@@ -36,7 +36,43 @@ pub struct CdpTargetLeaseRecord {
 }
 
 pub fn default_lease_dir(cdp_port: u16) -> PathBuf {
-    std::env::temp_dir()
+    resolve_lease_dir(
+        cdp_port,
+        std::env::var_os("GEMLATCH_CDP_LEASE_DIR").map(PathBuf::from),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::temp_dir(),
+    )
+}
+
+fn resolve_lease_dir(
+    cdp_port: u16,
+    explicit_dir: Option<PathBuf>,
+    xdg_runtime_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    if let Some(dir) = explicit_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return dir.join(cdp_port.to_string());
+    }
+    #[cfg(unix)]
+    {
+        if let Some(dir) = xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+            return dir.join("gemlatch-cdp-leases").join(cdp_port.to_string());
+        }
+        if let Some(dir) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
+            return dir
+                .join(".cache")
+                .join("gemlatch")
+                .join("cdp-leases")
+                .join(cdp_port.to_string());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (xdg_runtime_dir, home_dir);
+    }
+    temp_dir
         .join("gemlatch-cdp-leases")
         .join(cdp_port.to_string())
 }
@@ -547,5 +583,56 @@ mod tests {
         }
         assert_eq!(overlaps.load(Ordering::SeqCst), 0);
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn resolve_lease_dir_prefers_explicit_then_stable_unix_dirs_over_tmpdir() {
+        let explicit = PathBuf::from("/custom/leases");
+        assert_eq!(
+            resolve_lease_dir(
+                9222,
+                Some(explicit),
+                Some(PathBuf::from("/run/user/1000")),
+                Some(PathBuf::from("/home/u")),
+                PathBuf::from("/tmp/a"),
+            ),
+            PathBuf::from("/custom/leases/9222")
+        );
+
+        #[cfg(unix)]
+        {
+            let xdg = PathBuf::from("/run/user/1000");
+            assert_eq!(
+                resolve_lease_dir(
+                    9222,
+                    None,
+                    Some(xdg.clone()),
+                    Some(PathBuf::from("/home/u")),
+                    PathBuf::from("/tmp/script-a"),
+                ),
+                resolve_lease_dir(
+                    9222,
+                    None,
+                    Some(xdg),
+                    Some(PathBuf::from("/home/u")),
+                    PathBuf::from("/tmp/script-b"),
+                )
+            );
+            assert_eq!(
+                resolve_lease_dir(
+                    9222,
+                    None,
+                    None,
+                    Some(PathBuf::from("/home/u")),
+                    PathBuf::from("/tmp/script-a"),
+                ),
+                PathBuf::from("/home/u/.cache/gemlatch/cdp-leases/9222")
+            );
+        }
+
+        assert_eq!(
+            resolve_lease_dir(9222, None, None, None, PathBuf::from("/tmp/fallback")),
+            PathBuf::from("/tmp/fallback/gemlatch-cdp-leases/9222")
+        );
     }
 }

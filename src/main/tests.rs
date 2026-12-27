@@ -307,6 +307,7 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         task_tools: task_tools.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
+        registered_repos: std::collections::BTreeMap::new(),
         key_file_path: key_file,
         lead_key_file_path: dir.path().join("lead.key"),
         allow_shell_exec: false,
@@ -543,6 +544,7 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
         task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
+        registered_repos: std::collections::BTreeMap::new(),
         key_file_path: key_file,
         lead_key_file_path: dir.path().join("lead.key"),
         allow_shell_exec: false,
@@ -693,6 +695,7 @@ async fn web_lead_default_off_returns_404_empty_body() {
         task_tools: task_tools.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
+        registered_repos: std::collections::BTreeMap::new(),
         key_file_path: key_file,
         lead_key_file_path: dir.path().join("lead.key"),
         allow_shell_exec: false,
@@ -789,6 +792,7 @@ async fn web_lead_auth_isolation_and_health_fields() {
         task_tools: task_tools.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
+        registered_repos: std::collections::BTreeMap::new(),
         key_file_path: key_file,
         lead_key_file_path: lead_key_file,
         allow_shell_exec: false,
@@ -1011,6 +1015,7 @@ async fn workspace_switch_preserves_dual_key_redaction_and_rejects_lead_key_insi
         task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
+        registered_repos: std::collections::BTreeMap::new(),
         key_file_path: key_file,
         lead_key_file_path: lead_key_file,
         allow_shell_exec: false,
@@ -1059,6 +1064,7 @@ async fn workspace_switch_preserves_dual_key_redaction_and_rejects_lead_key_insi
         task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: manager.allowlist_path.clone(),
+        registered_repos: std::collections::BTreeMap::new(),
         key_file_path: manager.key_file_path.clone(),
         lead_key_file_path: manager.lead_key_file_path.clone(),
         allow_shell_exec: false,
@@ -1082,4 +1088,259 @@ async fn workspace_switch_preserves_dual_key_redaction_and_rejects_lead_key_insi
     assert_eq!(body["error"], "protected_path");
     drop(manager);
     unrestricted_manager.switch_root(&root2).await.unwrap();
+}
+
+fn init_temp_git_repo(dir: &std::path::Path) {
+    fs::create_dir_all(dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.invalid"]);
+    run_git(&["config", "user.name", "Test"]);
+    fs::write(dir.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+}
+
+#[tokio::test]
+async fn multi_repo_registry_isolates_concurrent_tasks_and_allowlists() {
+    let dir = tempdir().unwrap();
+    let alpha_root = dir.path().join("alpha");
+    let beta_root = dir.path().join("beta");
+    init_temp_git_repo(&alpha_root);
+    init_temp_git_repo(&beta_root);
+
+    let alpha_allow = dir.path().join("alpha-allowlist.toml");
+    let beta_allow = dir.path().join("beta-allowlist.toml");
+    let default_allow = dir.path().join("default-allowlist.toml");
+    fs::write(
+        &default_allow,
+        "max_timeout_ms = 5000\n\n[presets.default_check]\nread_only = true\nprogram = \"echo\"\nfixed_args = [\"default\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &alpha_allow,
+        "max_timeout_ms = 5000\n\n[presets.alpha_check]\nread_only = true\nprogram = \"echo\"\nfixed_args = [\"alpha\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &beta_allow,
+        "max_timeout_ms = 5000\n\n[presets.beta_check]\nread_only = true\nprogram = \"echo\"\nfixed_args = [\"beta\"]\n",
+    )
+    .unwrap();
+
+    let repos_toml = dir.path().join("repos.toml");
+    fs::write(
+        &repos_toml,
+        format!(
+            "[repos.alpha]\nroot = \"{}\"\nallowlist = \"{}\"\n\n[repos.beta]\nroot = \"{}\"\nallowlist = \"{}\"\n",
+            alpha_root.display(),
+            alpha_allow.display(),
+            beta_root.display(),
+            beta_allow.display(),
+        ),
+    )
+    .unwrap();
+
+    let registered_repos = load_repos_config(&repos_toml, &default_allow).unwrap();
+    assert_eq!(
+        registered_repos.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+
+    let key_file = dir.path().join("secret.key");
+    let key = load_key(&key_file, false).unwrap();
+    let key_str = key.as_str().to_owned();
+    let protected = vec![
+        default_allow.clone(),
+        alpha_allow.clone(),
+        beta_allow.clone(),
+        key_file.clone(),
+        repos_toml.clone(),
+    ];
+    let runtime = Arc::new(gemlatch::runtime_state::RuntimeState::open(dir.path(), 3099).unwrap());
+    let tools = AgentTools::new_with_options(&alpha_root, &default_allow, false, protected.clone())
+        .unwrap()
+        .with_delegate(true)
+        .unwrap()
+        .with_global_task_store(runtime.tasks_path())
+        .unwrap()
+        .with_redaction_secrets(false, &[&key_str])
+        .unwrap();
+    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let task_tools = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+    let manager = Arc::new(WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
+        current: shared.clone(),
+        task_tools: task_tools.clone(),
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: default_allow.clone(),
+        registered_repos,
+        key_file_path: key_file.clone(),
+        lead_key_file_path: dir.path().join("lead.key"),
+        allow_shell_exec: false,
+        enable_delegate: true,
+        enable_web_lead: false,
+        max_global_workers: 4,
+        allow_read_image: false,
+        unrestricted_fs: false,
+        protected_paths: protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
+        no_redact: false,
+        redaction_keys: vec![key_str],
+        runtime: Some(runtime.clone()),
+    });
+
+    // Unknown repo returns 400 unknown_repo.
+    let unknown_req: gemlatch::task_bus::SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+        "prompt": "test",
+        "repo": "missing",
+        "allow_concurrent": true,
+        "template": "review"
+    }))
+    .unwrap();
+    let (status, axum::Json(err_body)) = manager.submit_task(unknown_req).await.unwrap_err();
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(err_body["error"], "unknown_repo");
+
+    // Concurrent isolated writes on two distinct repos succeed simultaneously.
+    let alpha_req: gemlatch::task_bus::SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+        "prompt": "edit alpha",
+        "repo": "alpha",
+        "allow_concurrent": true,
+        "managed": { "isolate": true, "export_patch_only": true }
+    }))
+    .unwrap();
+    let beta_req: gemlatch::task_bus::SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+        "prompt": "edit beta",
+        "repo": "beta",
+        "allow_concurrent": true,
+        "managed": { "isolate": true, "export_patch_only": true }
+    }))
+    .unwrap();
+
+    let (alpha_res, beta_res) =
+        tokio::join!(manager.submit_task(alpha_req), manager.submit_task(beta_req));
+    let alpha_json = alpha_res.unwrap();
+    let beta_json = beta_res.unwrap();
+    let alpha_id = alpha_json["task_id"].as_str().unwrap();
+    let beta_id = beta_json["task_id"].as_str().unwrap();
+    assert_ne!(alpha_id, beta_id);
+    assert_ne!(alpha_json["root"], beta_json["root"]);
+
+    let (alpha_tools, beta_tools) = {
+        let registry = task_tools.read().unwrap();
+        (
+            registry.get(alpha_id).unwrap().clone(),
+            registry.get(beta_id).unwrap().clone(),
+        )
+    };
+    assert_ne!(alpha_tools.root(), beta_tools.root());
+    let run_preset = |tools: &Arc<AgentTools>, preset: &str| {
+        let tools = tools.clone();
+        let preset = preset.to_owned();
+        async move {
+            tools
+                .scoped_exec(
+                    gemlatch::tools::ScopedExecArgs {
+                        preset,
+                        args: None,
+                        timeout_ms: Some(5000),
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+        }
+    };
+    let alpha_ok = run_preset(&alpha_tools, "alpha_check").await;
+    assert!(alpha_ok.contains("alpha") && !alpha_ok.contains("[ERROR]"), "{alpha_ok}");
+    let alpha_denied = run_preset(&alpha_tools, "beta_check").await;
+    assert!(alpha_denied.contains("error") || alpha_denied.contains("ERROR") || alpha_denied.contains("unknown") || alpha_denied.contains("not"), "{alpha_denied}");
+    let beta_ok = run_preset(&beta_tools, "beta_check").await;
+    assert!(beta_ok.contains("beta") && !beta_ok.contains("[ERROR]"), "{beta_ok}");
+    let beta_denied = run_preset(&beta_tools, "alpha_check").await;
+    assert!(beta_denied.contains("error") || beta_denied.contains("ERROR") || beta_denied.contains("unknown") || beta_denied.contains("not"), "{beta_denied}");
+
+    // Verify /health and /local/workspace expose only repo names, not absolute paths.
+    let server = McpServer::from_shared_with_registry(
+        shared,
+        task_tools,
+        ExecutionGuard::new(),
+        ToolOptions {
+            allow_shell_exec: false,
+            enable_delegate: true,
+            allow_read_image: false,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let shutdown = CancellationToken::new();
+    let router = app(server, manager, key, None, port, shutdown.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let health = send_raw_http(
+        addr,
+        &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    let health_json: serde_json::Value = serde_json::from_str(http_body(&health)).unwrap();
+    assert_eq!(health_json["registered_repos"], serde_json::json!(["alpha", "beta"]));
+    let ws = send_raw_http(
+        addr,
+        &format!("GET /local/workspace HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(ws.starts_with("HTTP/1.1 200"), "{ws}");
+    let ws_json: serde_json::Value = serde_json::from_str(http_body(&ws)).unwrap();
+    assert_eq!(ws_json["registered_repos"], serde_json::json!(["alpha", "beta"]));
+    shutdown.cancel();
+    server_task.abort();
+
+    // Startup rejects an allowlist residing inside a registered repo root.
+    let bad_allow = beta_root.join("inside-allowlist.toml");
+    fs::write(
+        &bad_allow,
+        "max_timeout_ms = 5000\n\n[presets.bad_check]\nread_only = true\nprogram = \"echo\"\nfixed_args = [\"bad\"]\n",
+    )
+    .unwrap();
+    let bad_repos = dir.path().join("bad-repos.toml");
+    fs::write(
+        &bad_repos,
+        format!(
+            "[repos.alpha]\nroot = \"{}\"\n[repos.beta]\nroot = \"{}\"\nallowlist = \"{}\"\n",
+            alpha_root.display(),
+            beta_root.display(),
+            bad_allow.display(),
+        ),
+    )
+    .unwrap();
+    let bad_cli = Cli::try_parse_from([
+        "gemlatch",
+        "--repos",
+        bad_repos.to_str().unwrap(),
+        "--allowlist",
+        default_allow.to_str().unwrap(),
+        "--key-file",
+        key_file.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(run(bad_cli).await.is_err());
 }

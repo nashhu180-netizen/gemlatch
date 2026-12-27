@@ -249,6 +249,7 @@ pub(super) async fn run_cross_review(
         format: primary_opts.format,
         selectors_path: primary_opts.selectors_path.clone(),
         workspace: primary_opts.workspace.clone(),
+        repo: primary_opts.repo.clone(),
         report_path: None,
         max_stdout_bytes: primary_opts.max_stdout_bytes,
         cross_review: false,
@@ -270,6 +271,7 @@ pub(super) async fn run_cross_review(
         require_task_id: primary_opts.require_task_id,
         base_head: None,
         launch_stagger_ms: 0,
+        idle_timeout_sec: primary_opts.idle_timeout_sec,
         cancel_token: primary_opts.cancel_token.clone(),
         dispatch_paused: primary_opts.dispatch_paused.clone(),
     };

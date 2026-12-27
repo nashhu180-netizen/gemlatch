@@ -312,15 +312,19 @@ impl DelegatePage<'_> {
         &mut self,
         candidate: &str,
         observed_task_id: Option<&str>,
+        task_claimed: bool,
         session: &mut DelegateSession,
         last_saved_url: &mut String,
     ) -> bool {
         if !gemini_tab_urls_match(candidate, &self.current_url) {
-            if !(self.allow_created_chat
-                && observed_task_id == Some(self.task_id)
-                && is_specific_gemini_chat_url(candidate)
-                && same_or_created_conversation(&self.current_url, candidate))
-            {
+            if !should_bind_created_chat(
+                self.allow_created_chat,
+                &self.current_url,
+                candidate,
+                self.task_id,
+                observed_task_id,
+                task_claimed,
+            ) {
                 return false;
             }
             self.allow_created_chat = false;
@@ -341,6 +345,7 @@ impl DelegatePage<'_> {
         &mut self,
         session: &mut DelegateSession,
         last_saved_url: &mut String,
+        task_claimed: bool,
     ) {
         if let Ok(Ok(probe)) = tokio::time::timeout(
             Duration::from_millis(800),
@@ -351,6 +356,7 @@ impl DelegatePage<'_> {
             self.observe_chat_url(
                 &probe.url,
                 probe.last_user_task_id.as_deref(),
+                task_claimed,
                 session,
                 last_saved_url,
             );
@@ -746,6 +752,9 @@ pub(super) async fn prepare_delegate(
     });
     if let Some(ref base_head) = opts.base_head {
         submit_payload["base_head"] = Value::String(base_head.clone());
+    }
+    if let Some(ref repo) = opts.repo {
+        submit_payload["repo"] = Value::String(repo.clone());
     }
     let submit_timeout = Duration::from_secs(if opts.managed.is_some() { 70 } else { 10 });
     let submit_started = Instant::now();
@@ -1876,6 +1885,70 @@ impl ConnectingStallTracker {
     }
 }
 
+fn should_bind_created_chat(
+    allow_created_chat: bool,
+    current_url: &str,
+    candidate: &str,
+    task_id: &str,
+    observed_task_id: Option<&str>,
+    task_claimed: bool,
+) -> bool {
+    let task_id_ok = match observed_task_id {
+        Some(observed) => observed == task_id,
+        None => task_claimed,
+    };
+    allow_created_chat
+        && task_id_ok
+        && is_specific_gemini_chat_url(candidate)
+        && same_or_created_conversation(current_url, candidate)
+}
+
+struct IdleStallTracker {
+    threshold: Option<Duration>,
+    last_activity: Instant,
+    last_calls: u64,
+    last_reply_sig: Option<(usize, usize, u32)>,
+}
+
+impl IdleStallTracker {
+    fn new(threshold_sec: u64, now: Instant) -> Self {
+        Self {
+            threshold: (threshold_sec > 0).then(|| Duration::from_secs(threshold_sec)),
+            last_activity: now,
+            last_calls: 0,
+            last_reply_sig: None,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        probe: &PageProbe,
+        heartbeat: Option<&McpHeartbeat>,
+        now: Instant,
+    ) -> Option<u64> {
+        let limit = self.threshold?;
+        let in_flight = heartbeat.is_some_and(|hb| {
+            hb.in_flight_calls > 0 || hb.acceptance_in_flight > 0
+        });
+        let calls = heartbeat.map_or(0, |hb| hb.total_calls_for_task);
+        let reply_sig = (
+            probe.reply_count,
+            probe.last_reply_len,
+            probe.last_reply_fingerprint,
+        );
+        let reply_changed = self.last_reply_sig != Some(reply_sig);
+        let calls_changed = calls != self.last_calls;
+        self.last_calls = calls;
+        self.last_reply_sig = Some(reply_sig);
+        if in_flight || probe.approval_card_visible || calls_changed || reply_changed {
+            self.last_activity = now;
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.last_activity);
+        (elapsed >= limit).then_some(elapsed.as_secs())
+    }
+}
+
 fn build_connecting_resume_prompt(task_id: &str, read_only: bool, task_claimed: bool) -> String {
     match (read_only, task_claimed) {
         (true, true) => format!(
@@ -2039,6 +2112,7 @@ async fn watchdog_loop(
     let mut saved_partial_reply: Option<String> = None;
     let mut nudge_deadline: Option<Instant> = None;
     let mut connecting_stall = ConnectingStallTracker::from_env();
+    let mut idle_stall = IdleStallTracker::new(page.opts.idle_timeout_sec, Instant::now());
     let mut last_envelope: Option<TaskEnvelope> = None;
     let mut round_deadline = deadline.execution;
 
@@ -2124,11 +2198,13 @@ async fn watchdog_loop(
                         continue;
                     }
                 }
+                page.refresh_chat_url(session, last_saved_url, true).await;
                 return Ok(finish_timeout(
                     &page,
                     last_envelope.as_ref(),
                     available_reply(stability.last_preview(), saved_partial_reply.as_deref()),
                     connecting_stall.stalled_app(),
+                    None,
                 )
                 .await);
             }
@@ -2136,9 +2212,13 @@ async fn watchdog_loop(
         let (wait_res, probe_res) = match round {
             Ok(pair) => pair,
             Err((block, probe)) => {
+                let task_claimed = last_envelope
+                    .as_ref()
+                    .is_some_and(|e| e.mcp_heartbeat.total_calls_for_task > 0);
                 let bound = page.observe_chat_url(
                     &probe.url,
                     probe.last_user_task_id.as_deref(),
+                    task_claimed,
                     session,
                     last_saved_url,
                 );
@@ -2159,10 +2239,14 @@ async fn watchdog_loop(
             }
         };
 
+        let prev_task_claimed = last_envelope
+            .as_ref()
+            .is_some_and(|e| e.mcp_heartbeat.total_calls_for_task > 0);
         let bound_probe = probe_res.as_ref().is_ok_and(|probe| {
             page.observe_chat_url(
                 &probe.value.url,
                 probe.value.last_user_task_id.as_deref(),
+                prev_task_claimed,
                 session,
                 last_saved_url,
             )
@@ -2173,7 +2257,7 @@ async fn watchdog_loop(
         let env = task.value;
         last_seq = env.seq;
         if env.task.status.is_terminal() {
-            page.refresh_chat_url(session, last_saved_url).await;
+            page.refresh_chat_url(session, last_saved_url, true).await;
             let status = env.task.status;
             let reply = if has_partial_output(status) {
                 let preview = if bound_probe {
@@ -2205,11 +2289,13 @@ async fn watchdog_loop(
         last_envelope = Some(env);
         round_deadline = effective_deadline;
         if now >= round_deadline {
+            page.refresh_chat_url(session, last_saved_url, true).await;
             return Ok(finish_timeout(
                 &page,
                 last_envelope.as_ref(),
                 available_reply(stability.last_preview(), saved_partial_reply.as_deref()),
                 connecting_stall.stalled_app(),
+                None,
             )
             .await);
         }
@@ -2331,7 +2417,9 @@ async fn watchdog_loop(
                         url,
                         last_reply_preview,
                     }) => {
-                        if !page.observe_chat_url(&url, None, session, last_saved_url) {
+                        let claimed =
+                            envelope.is_some_and(|e| e.mcp_heartbeat.total_calls_for_task > 0);
+                        if !page.observe_chat_url(&url, None, claimed, session, last_saved_url) {
                             continue;
                         }
                         let fb =
@@ -2345,6 +2433,19 @@ async fn watchdog_loop(
                     }
                 }
             }
+        }
+        if let Some(idle_secs) =
+            idle_stall.observe(&probe, envelope.map(|env| &env.mcp_heartbeat), now)
+        {
+            page.refresh_chat_url(session, last_saved_url, true).await;
+            return Ok(finish_timeout(
+                &page,
+                last_envelope.as_ref(),
+                fallback,
+                connecting_stall.stalled_app(),
+                Some(idle_secs),
+            )
+            .await);
         }
         let stable = stability.observe(&probe, has_new_reply, heartbeat_active);
         let nonce = envelope.and_then(|env| env.task.nonce.as_deref());
@@ -2390,9 +2491,11 @@ async fn watchdog_loop(
             if recovered {
                 stability.reset_idle();
             }
+            let read_claimed = envelope.is_some_and(|e| e.mcp_heartbeat.total_calls_for_task > 0);
             if !page.observe_chat_url(
                 &latest.url,
                 latest.last_user_task_id.as_deref(),
+                read_claimed,
                 session,
                 last_saved_url,
             ) {
@@ -2424,7 +2527,7 @@ async fn watchdog_loop(
                 continue;
             }
             if let Some(result) = result {
-                page.refresh_chat_url(session, last_saved_url).await;
+                page.refresh_chat_url(session, last_saved_url, true).await;
                 return Ok(finish_nonce_report(
                     &page,
                     envelope,
@@ -2435,14 +2538,14 @@ async fn watchdog_loop(
                 .await);
             }
             if let Some(sentinel) = matching_sentinel(&page, Some(&reply)) {
-                page.refresh_chat_url(session, last_saved_url).await;
+                page.refresh_chat_url(session, last_saved_url, true).await;
                 return Ok(
                     finish_with_sentinel(&page, envelope, sentinel, Some(&reply), None).await,
                 );
             }
             if saved_partial_reply.is_some() {
                 let warning = "Gemini Web reply still lacks a valid nonce-delimited result after one follow-up.";
-                page.refresh_chat_url(session, last_saved_url).await;
+                page.refresh_chat_url(session, last_saved_url, true).await;
                 return Ok(finish_nonce_report(
                     &page,
                     envelope,
@@ -2487,7 +2590,9 @@ async fn watchdog_loop(
                     url,
                     last_reply_preview,
                 }) => {
-                    let bound = page.observe_chat_url(&url, None, session, last_saved_url);
+                    let claimed =
+                        envelope.is_some_and(|e| e.mcp_heartbeat.total_calls_for_task > 0);
+                    let bound = page.observe_chat_url(&url, None, claimed, session, last_saved_url);
                     if !bound {
                         continue;
                     }
@@ -2533,7 +2638,8 @@ async fn watchdog_loop(
                 last_reply_preview,
             }) = nudge_res
             {
-                if !page.observe_chat_url(&url, None, session, last_saved_url) {
+                let claimed = envelope.is_some_and(|e| e.mcp_heartbeat.total_calls_for_task > 0);
+                if !page.observe_chat_url(&url, None, claimed, session, last_saved_url) {
                     continue;
                 }
                 return Ok(page
@@ -2544,7 +2650,7 @@ async fn watchdog_loop(
         }
 
         if nudge_deadline.is_none_or(|d| Instant::now() >= d) {
-            page.refresh_chat_url(session, last_saved_url).await;
+            page.refresh_chat_url(session, last_saved_url, true).await;
             return Ok(finish_with_fallback(&page, envelope, fallback).await);
         }
         sleep_remainder(
@@ -2560,15 +2666,23 @@ async fn finish_timeout(
     env: Option<&TaskEnvelope>,
     fallback: &str,
     connecting_stalled_app: Option<&str>,
+    idle_stall_secs: Option<u64>,
 ) -> DelegateReport {
-    let (reason, error_code): (String, &'static str) = match connecting_stalled_app {
-        Some(app) => (
+    let (reason, error_code): (String, &'static str) = match (connecting_stalled_app, idle_stall_secs)
+    {
+        (Some(app), _) => (
             format!(
                 "Delegation timed out while Gemini Web remained stuck on \"Connecting to {app}\" with idle local MCP heartbeat (retry or use --task-reasoning everyday / Helium if Neon remains unresponsive)"
             ),
             "connecting_stalled",
         ),
-        None => (
+        (None, Some(secs)) => (
+            format!(
+                "Delegation stopped early after {secs}s with no MCP tool calls or Gemini Web reply progress (idle_timeout)"
+            ),
+            "idle_timeout",
+        ),
+        (None, None) => (
             "Delegation exceeded its execution or bounded acceptance deadline".into(),
             "timed_out",
         ),
@@ -3072,6 +3186,103 @@ mod tests {
         assert_eq!(
             super::extract_approval_tool("Let Gemini use rm -rf /; bad?"),
             None
+        );
+    }
+
+    #[test]
+    fn should_bind_created_chat_accepts_claimed_without_id_and_rejects_foreign_id() {
+        let fresh = "https://gemini.google.com/app?hl=en";
+        let created = "https://gemini.google.com/app/abc123def456?hl=en";
+        assert!(super::should_bind_created_chat(
+            true,
+            fresh,
+            created,
+            "t_expected",
+            Some("t_expected"),
+            false
+        ));
+        assert!(super::should_bind_created_chat(
+            true,
+            fresh,
+            created,
+            "t_expected",
+            None,
+            true
+        ));
+        assert!(!super::should_bind_created_chat(
+            true,
+            fresh,
+            created,
+            "t_expected",
+            None,
+            false
+        ));
+        assert!(!super::should_bind_created_chat(
+            true,
+            fresh,
+            created,
+            "t_expected",
+            Some("t_other"),
+            true
+        ));
+        assert!(!super::should_bind_created_chat(
+            false,
+            fresh,
+            created,
+            "t_expected",
+            Some("t_expected"),
+            true
+        ));
+    }
+
+    #[test]
+    fn idle_stall_tracker_resets_on_activity_pauses_inflight_and_triggers_after_threshold() {
+        let t0 = Instant::now();
+        let mut tracker = super::IdleStallTracker::new(60, t0);
+        let mut probe = PageProbe::default();
+        let mut hb = crate::task_bus::McpHeartbeat::default();
+
+        // First observation seeds state and resets timer.
+        assert_eq!(tracker.observe(&probe, Some(&hb), t0), None);
+        assert_eq!(
+            tracker.observe(&probe, Some(&hb), t0 + Duration::from_secs(59)),
+            None
+        );
+
+        // New MCP tool call resets timer.
+        hb.total_calls_for_task = 1;
+        assert_eq!(
+            tracker.observe(&probe, Some(&hb), t0 + Duration::from_secs(60)),
+            None
+        );
+
+        // In-flight call keeps timer reset even without call count change.
+        hb.in_flight_calls = 1;
+        assert_eq!(
+            tracker.observe(&probe, Some(&hb), t0 + Duration::from_secs(180)),
+            None
+        );
+        hb.in_flight_calls = 0;
+
+        // Reply fingerprint progress resets timer.
+        probe.last_reply_fingerprint = 42;
+        assert_eq!(
+            tracker.observe(&probe, Some(&hb), t0 + Duration::from_secs(250)),
+            None
+        );
+
+        // Approval card visible pauses idle timer.
+        probe.approval_card_visible = true;
+        assert_eq!(
+            tracker.observe(&probe, Some(&hb), t0 + Duration::from_secs(400)),
+            None
+        );
+        probe.approval_card_visible = false;
+
+        // Once completely idle past threshold, returns elapsed seconds.
+        assert_eq!(
+            tracker.observe(&probe, Some(&hb), t0 + Duration::from_secs(461)),
+            Some(61)
         );
     }
 }

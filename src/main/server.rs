@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,6 +43,101 @@ struct SwitchWorkspaceRequest {
     root: String,
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReposConfig {
+    #[serde(default)]
+    pub(super) repos: BTreeMap<String, RepoProfileConfig>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RepoProfileConfig {
+    pub(super) root: PathBuf,
+    #[serde(default)]
+    pub(super) allowlist: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RegisteredRepo {
+    pub(super) name: String,
+    pub(super) root: PathBuf,
+    pub(super) allowlist_path: PathBuf,
+}
+
+pub(super) fn is_valid_repo_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !matches!(name, "." | "..")
+}
+
+pub(super) fn load_repos_config(
+    config_path: &Path,
+    default_allowlist: &Path,
+) -> super::AppResult<BTreeMap<String, RegisteredRepo>> {
+    let raw = std::fs::read_to_string(config_path).map_err(|err| {
+        std::io::Error::other(format!(
+            "failed to read --repos file {}: {err}",
+            config_path.display()
+        ))
+    })?;
+    let parsed: ReposConfig = toml::from_str(&raw).map_err(|err| {
+        std::io::Error::other(format!(
+            "invalid --repos TOML {}: {err}",
+            config_path.display()
+        ))
+    })?;
+    if parsed.repos.is_empty() {
+        return Err(std::io::Error::other("--repos file must define at least one [repos.<name>] entry").into());
+    }
+    let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut resolved = BTreeMap::new();
+    for (name, profile) in parsed.repos {
+        if !is_valid_repo_name(&name) {
+            return Err(std::io::Error::other(format!(
+                "invalid repo name '{name}' in --repos (allowed: [A-Za-z0-9._-]+)"
+            ))
+            .into());
+        }
+        if profile.root.as_os_str().is_empty() || !profile.root.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "repo '{name}' root must be an existing directory: {}",
+                profile.root.display()
+            ))
+            .into());
+        }
+        let root = std::fs::canonicalize(&profile.root).map_err(|err| {
+            std::io::Error::other(format!(
+                "failed to canonicalize repo '{name}' root {}: {err}",
+                profile.root.display()
+            ))
+        })?;
+        let raw_allowlist = match profile.allowlist {
+            Some(path) if path.is_relative() => config_dir.join(path),
+            Some(path) => path,
+            None => default_allowlist.to_path_buf(),
+        };
+        let allowlist_path = std::fs::canonicalize(&raw_allowlist).map_err(|err| {
+            std::io::Error::other(format!(
+                "failed to canonicalize repo '{name}' allowlist {}: {err}",
+                raw_allowlist.display()
+            ))
+        })?;
+        resolved.insert(
+            name.clone(),
+            RegisteredRepo {
+                name,
+                root,
+                allowlist_path,
+            },
+        );
+    }
+    Ok(resolved)
+}
+
 pub(super) struct WorkspaceManager {
     pub(super) workspace_lock: std::sync::Mutex<
         std::collections::HashMap<PathBuf, gemlatch::runtime_state::WorkspaceLock>,
@@ -51,6 +146,7 @@ pub(super) struct WorkspaceManager {
     pub(super) task_tools: gemlatch::tools::TaskToolsRegistry,
     pub(super) switch_lock: tokio::sync::Mutex<()>,
     pub(super) allowlist_path: PathBuf,
+    pub(super) registered_repos: BTreeMap<String, RegisteredRepo>,
     pub(super) key_file_path: PathBuf,
     pub(super) lead_key_file_path: PathBuf,
     pub(super) allow_shell_exec: bool,
@@ -118,10 +214,18 @@ impl WorkspaceManager {
     }
 
     pub(super) fn build_tools(&self, root: &Path) -> super::AppResult<AgentTools> {
+        self.build_tools_with_allowlist(root, &self.allowlist_path)
+    }
+
+    pub(super) fn build_tools_with_allowlist(
+        &self,
+        root: &Path,
+        allowlist_path: &Path,
+    ) -> super::AppResult<AgentTools> {
         let redaction_refs: Vec<&str> = self.redaction_keys.iter().map(String::as_str).collect();
         let tools = AgentTools::new_with_read_options(
             root,
-            &self.allowlist_path,
+            allowlist_path,
             self.unrestricted_fs,
             self.protected_paths.clone(),
             self.cli_read_roots.clone(),
@@ -480,6 +584,7 @@ pub(super) fn app_with_max_mcp_body(
                     "active_task_id": bus.as_ref().and_then(|b| b.active_task_id()),
                     "active_task_ids": bus.as_ref().map_or_else(Vec::new, |b| b.active_task_ids()),
                     "in_flight_calls": bus.as_ref().map_or(0, |b| b.in_flight_calls()),
+                    "registered_repos": state.manager.registered_repos.keys().collect::<Vec<_>>(),
                 }))
             }),
         )
@@ -517,6 +622,7 @@ pub(super) fn app_with_max_mcp_body(
                     "protected_paths": protected_paths,
                     "redaction": tools.redaction_config(),
                     "redaction_key_file": (!state.manager.redaction_keys.is_empty()).then_some(&state.manager.key_file_path),
+                    "registered_repos": state.manager.registered_repos.keys().collect::<Vec<_>>(),
                 }))
             })
             .post(

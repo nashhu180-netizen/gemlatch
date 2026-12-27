@@ -314,6 +314,8 @@ pub struct SubmitTaskRequest {
     #[serde(default)]
     pub workspace_root: Option<PathBuf>,
     #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
     pub review_feedback: Option<String>,
     #[serde(default)]
     pub base_head: Option<String>,
@@ -1832,6 +1834,7 @@ mod tests {
             managed: None,
             lease_owner: None,
             workspace_root: None,
+            repo: None,
             review_feedback: None,
             base_head: Some("abc1234".into()),
             batch_id: None,

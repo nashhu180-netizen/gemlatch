@@ -1968,6 +1968,7 @@ fn build_item_delegate_options(
             .clone()
             .or_else(|| plan.defaults.workspace.clone())
             .or_else(|| plan.workspace_root.clone()),
+        repo: None,
         report_path: None,
         max_stdout_bytes: cli.max_stdout_bytes,
         cross_review,
@@ -1990,6 +1991,7 @@ fn build_item_delegate_options(
         require_task_id: allow_concurrent,
         base_head: pinned_base_head.map(str::to_owned),
         launch_stagger_ms,
+        idle_timeout_sec: 0,
         cancel_token,
         dispatch_paused: None,
     };

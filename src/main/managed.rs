@@ -206,6 +206,13 @@ impl WorkspaceManager {
         if canonical == current.root() {
             return Ok(canonical);
         }
+        if self
+            .registered_repos
+            .values()
+            .any(|repo| repo.root == canonical)
+        {
+            return Ok(canonical);
+        }
         if self.unrestricted_fs {
             return Ok(canonical);
         }
@@ -223,6 +230,39 @@ impl WorkspaceManager {
             "workspace_root_forbidden",
             "cross-workspace batch submission requires --unrestricted-fs or an allowed root",
         ))
+    }
+
+    pub(super) fn resolve_task_workspace(
+        &self,
+        req: &SubmitTaskRequest,
+        is_read_only: bool,
+        current_root: &Path,
+    ) -> HttpResult<(PathBuf, PathBuf)> {
+        if let Some(repo_name) = &req.repo {
+            let entry = self.registered_repos.get(repo_name).ok_or_else(|| {
+                let known: Vec<&str> = self.registered_repos.keys().map(String::as_str).collect();
+                error(
+                    StatusCode::BAD_REQUEST,
+                    "unknown_repo",
+                    format!(
+                        "unknown repo '{repo_name}'; registered repos: [{}]",
+                        known.join(", ")
+                    ),
+                )
+            })?;
+            return Ok((entry.root.clone(), entry.allowlist_path.clone()));
+        }
+        if let Some(expected) = &req.workspace_root {
+            let validated = self.validate_batch_workspace_root(expected, is_read_only)?;
+            let allowlist = self
+                .registered_repos
+                .values()
+                .find(|repo| repo.root == validated)
+                .map_or(&self.allowlist_path, |repo| &repo.allowlist_path)
+                .clone();
+            return Ok((validated, allowlist));
+        }
+        Ok((current_root.to_path_buf(), self.allowlist_path.clone()))
     }
 
     pub(super) async fn submit_task(&self, mut req: SubmitTaskRequest) -> HttpResult<Value> {
@@ -320,33 +360,31 @@ impl WorkspaceManager {
             break (switch, current, bus, batch_checkpoint);
         };
         let is_read_only = req.template.is_some_and(TaskTemplate::is_read_only);
-        let effective_root = if let Some(expected) = &req.workspace_root {
-            let validated = self.validate_batch_workspace_root(expected, is_read_only)?;
-            if let Some(batch) = &batch_checkpoint {
-                let item_root = req
-                    .batch_index
-                    .and_then(|idx| batch.items.get(idx))
-                    .and_then(|item| item.workspace_root.as_deref())
-                    .and_then(|p| std::fs::canonicalize(p).ok());
-                let batch_root = batch
-                    .workspace_root
-                    .as_deref()
-                    .and_then(|p| std::fs::canonicalize(p).ok());
-                let allowed = item_root.as_deref() == Some(validated.as_path())
-                    || (item_root.is_none() && batch_root.as_deref() == Some(validated.as_path()))
-                    || validated.as_path() == current.root();
-                if !allowed {
-                    return Err(error(
-                        StatusCode::FORBIDDEN,
-                        "workspace_root_mismatch",
-                        "task workspace_root does not match the batch checkpoint workspace_root",
-                    ));
-                }
+        let (effective_root, effective_allowlist) =
+            self.resolve_task_workspace(&req, is_read_only, current.root())?;
+        if req.workspace_root.is_some()
+            && let Some(batch) = &batch_checkpoint
+        {
+            let item_root = req
+                .batch_index
+                .and_then(|idx| batch.items.get(idx))
+                .and_then(|item| item.workspace_root.as_deref())
+                .and_then(|p| std::fs::canonicalize(p).ok());
+            let batch_root = batch
+                .workspace_root
+                .as_deref()
+                .and_then(|p| std::fs::canonicalize(p).ok());
+            let allowed = item_root.as_deref() == Some(effective_root.as_path())
+                || (item_root.is_none() && batch_root.as_deref() == Some(effective_root.as_path()))
+                || effective_root.as_path() == current.root();
+            if !allowed {
+                return Err(error(
+                    StatusCode::FORBIDDEN,
+                    "workspace_root_mismatch",
+                    "task workspace_root does not match the batch checkpoint workspace_root",
+                ));
             }
-            validated
-        } else {
-            current.root().to_path_buf()
-        };
+        }
         let map_bus = |e: gemlatch::task_bus::TaskBusError| {
             // Keep the original task-bus error shape for callers.
             let text = current.redactor().redact(TextKind::Source, &e.to_string());
@@ -404,7 +442,7 @@ impl WorkspaceManager {
                         lease.active_root.as_path()
                     });
                 let mut tools = self
-                    .build_tools(root)
+                    .build_tools_with_allowlist(root, &effective_allowlist)
                     .map_err(internal)?
                     .with_shell_exec(false);
                 if let Some(isolation) = review_lease
@@ -472,7 +510,7 @@ impl WorkspaceManager {
                 self.claim_workspace(&lease.original_root).map_err(internal)?;
                 self.claim_workspace(&lease.active_root).map_err(internal)?;
                 let mut tools = self
-                    .build_tools(&lease.active_root)
+                    .build_tools_with_allowlist(&lease.active_root, &effective_allowlist)
                     .map_err(internal)?
                     .with_bound_task(id.clone());
                 if let Some(isolation) = &lease.isolation {
@@ -531,7 +569,8 @@ impl WorkspaceManager {
             return prepared;
         }
 
-        let cross_workspace = effective_root != current.root();
+        let cross_workspace =
+            effective_root != current.root() || effective_allowlist != self.allowlist_path;
         if cross_workspace {
             req.require_task_id = true;
         }
@@ -566,7 +605,9 @@ impl WorkspaceManager {
                 .map(|_| self.runtime())
                 .transpose()?;
             let record = if cross_workspace {
-                let mut tools = self.build_tools(&effective_root).map_err(internal)?;
+                let mut tools = self
+                    .build_tools_with_allowlist(&effective_root, &effective_allowlist)
+                    .map_err(internal)?;
                 if is_read_only {
                     tools = tools.with_shell_exec(false);
                 }
@@ -646,7 +687,7 @@ impl WorkspaceManager {
             self.claim_workspace(&lease.active_root).map_err(internal)?;
             let tools = if cross_workspace {
                 let mut tools = self
-                    .build_tools(&lease.active_root)
+                    .build_tools_with_allowlist(&lease.active_root, &effective_allowlist)
                     .map_err(internal)?
                     .with_bound_task(id.clone());
                 if let Some(isolation) = &lease.isolation {
@@ -2665,6 +2706,7 @@ mod recovery_tests {
             task_tools: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             switch_lock: tokio::sync::Mutex::new(()),
             allowlist_path: allowlist,
+            registered_repos: std::collections::BTreeMap::new(),
             key_file_path: temp.path().join("key"),
             lead_key_file_path: temp.path().join("lead.key"),
             allow_shell_exec: false,

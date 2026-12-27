@@ -29,6 +29,9 @@ pub(super) struct Cli {
     /// Defaults to allowlist.toml alongside the executable, not in the workspace.
     #[arg(long)]
     pub(super) allowlist: Option<PathBuf>,
+    /// Optional TOML registry mapping named repositories to their own root and allowlist.
+    #[arg(long)]
+    pub(super) repos: Option<PathBuf>,
     /// Defaults to secret.key alongside the executable, not in the workspace.
     /// Required to be passed explicitly by local launch scripts.
     #[arg(long)]
@@ -318,6 +321,9 @@ pub(super) struct DelegateArgs {
     /// Overall delegation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub(super) timeout_sec: u64,
+    /// Optional early-stop idle timeout in seconds (0 disables; falls back to GEMLATCH_IDLE_TIMEOUT_SEC).
+    #[arg(long, default_value_t = 0)]
+    pub(super) idle_timeout_sec: u64,
     /// Retained for compatibility. An Allow/Deny card always triggers an immediate exit.
     #[arg(long, default_value_t = 180)]
     pub(super) approval_timeout_sec: u64,
@@ -336,6 +342,9 @@ pub(super) struct DelegateArgs {
     /// Optional target workspace directory; auto-switches gateway before delegating if different.
     #[arg(long)]
     pub(super) workspace: Option<PathBuf>,
+    /// Named repository registered via gateway --repos for single-port multi-repo routing.
+    #[arg(long, conflicts_with = "workspace")]
+    pub(super) repo: Option<String>,
     /// Optional path overriding full report JSON output (defaults to .mcp-trash/reports/<task_id>.json).
     #[arg(long)]
     pub(super) report_path: Option<PathBuf>,

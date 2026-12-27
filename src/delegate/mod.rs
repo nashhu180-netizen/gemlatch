@@ -310,6 +310,8 @@ pub struct DelegateOptions {
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
+    #[serde(default)]
+    pub repo: Option<String>,
     pub report_path: Option<PathBuf>,
     pub max_stdout_bytes: usize,
     pub cross_review: bool,
@@ -333,6 +335,8 @@ pub struct DelegateOptions {
     pub base_head: Option<String>,
     #[serde(default)]
     pub launch_stagger_ms: u64,
+    #[serde(default)]
+    pub idle_timeout_sec: u64,
     #[serde(skip)]
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
     #[serde(skip)]

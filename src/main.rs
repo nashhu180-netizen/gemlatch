@@ -88,6 +88,18 @@ async fn run(cli: Cli) -> AppResult<()> {
     if cli.enable_web_lead && !cli.enable_delegate {
         return Err(io::Error::other("--enable-web-lead requires --enable-delegate").into());
     }
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .ok_or_else(|| io::Error::other("executable has no parent directory"))?
+        .to_path_buf();
+    let allowlist = std::fs::canonicalize(match cli.allowlist {
+        Some(path) => path,
+        None => exe_dir.join("allowlist.toml"),
+    })?;
+    let registered_repos = match &cli.repos {
+        Some(path) => load_repos_config(path, &allowlist)?,
+        None => std::collections::BTreeMap::new(),
+    };
     let root = match cli.root {
         Some(path) => {
             if path.as_os_str().is_empty() || !path.is_dir() {
@@ -97,6 +109,12 @@ async fn run(cli: Cli) -> AppResult<()> {
             }
             path
         }
+        None if !registered_repos.is_empty() => registered_repos
+            .values()
+            .next()
+            .expect("non-empty registered_repos")
+            .root
+            .clone(),
         None if cli.unrestricted_fs => std::env::current_dir()?,
         None => {
             return Err(io::Error::other("--root must be a non-empty existing directory").into());
@@ -105,14 +123,6 @@ async fn run(cli: Cli) -> AppResult<()> {
     if !matches!(cli.host.as_str(), "127.0.0.1" | "localhost") {
         return Err(io::Error::other("--host must be exactly 127.0.0.1 or localhost").into());
     }
-    let exe_dir = std::env::current_exe()?
-        .parent()
-        .ok_or_else(|| io::Error::other("executable has no parent directory"))?
-        .to_path_buf();
-    let allowlist = std::fs::canonicalize(match cli.allowlist {
-        Some(path) => path,
-        None => exe_dir.join("allowlist.toml"),
-    })?;
     let key_file = std::path::absolute(match cli.key_file {
         Some(path) => path,
         None => exe_dir.join("secret.key"),
@@ -139,11 +149,41 @@ async fn run(cli: Cli) -> AppResult<()> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(io::Error::other)?;
     let mut protected_paths = vec![allowlist.clone(), key_file.clone(), lead_key_file.clone()];
+    for repo in registered_repos.values() {
+        if !protected_paths.contains(&repo.allowlist_path) {
+            protected_paths.push(repo.allowlist_path.clone());
+        }
+    }
+    if let Some(repos_file) = &cli.repos
+        && let Ok(canon) = std::fs::canonicalize(repos_file)
+    {
+        protected_paths.push(canon);
+    }
     for base in [&allowlist, &key_file, &lead_key_file] {
         if let Some(parent) = base.parent() {
             protected_paths.push(parent.join("current-mcp-url.txt"));
             protected_paths.push(parent.join("current-lead-mcp-url.txt"));
             protected_paths.push(parent.join(".runtime"));
+        }
+    }
+    if !cli.unrestricted_fs {
+        for repo in registered_repos.values() {
+            ensure_path_outside_root(&repo.root, &repo.allowlist_path)?;
+            ensure_path_outside_root(&repo.root, &key_file)?;
+            if cli.enable_web_lead || cli.rotate_lead_key {
+                ensure_path_outside_root(&repo.root, &lead_key_file)?;
+            }
+            for protected in &protected_paths {
+                let resolved = std::fs::canonicalize(protected).unwrap_or_else(|_| protected.clone());
+                if repo.root.starts_with(&resolved) || resolved.starts_with(&repo.root) {
+                    return Err(io::Error::other(format!(
+                        "repo '{}' root overlaps protected path {}",
+                        repo.name,
+                        resolved.display()
+                    ))
+                    .into());
+                }
+            }
         }
     }
     // Safe-by-default: shell_exec, delegate, read_image, and unrestricted_fs are on only when allowlist or CLI opts in.
@@ -226,6 +266,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         task_tools: task_tools.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
+        registered_repos,
         key_file_path: key_file,
         lead_key_file_path: lead_key_file,
         allow_shell_exec,
@@ -370,13 +411,17 @@ async fn main() {
                     worker_pid: (!args.detach).then(std::process::id),
                 }
             });
-            let launch_stagger_ms = if args.concurrent {
-                std::env::var("GEMLATCH_SWARM_STAGGER_MS")
+            let launch_stagger_ms = std::env::var("GEMLATCH_SWARM_STAGGER_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if args.concurrent { 3500 } else { 2000 });
+            let idle_timeout_sec = if args.idle_timeout_sec > 0 {
+                args.idle_timeout_sec
+            } else {
+                std::env::var("GEMLATCH_IDLE_TIMEOUT_SEC")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(2000)
-            } else {
-                0
+                    .unwrap_or(0)
             };
             let code = Box::pin(run_delegate(DelegateOptions {
                 prompt,
@@ -409,6 +454,7 @@ async fn main() {
                 format,
                 selectors_path: args.selectors,
                 workspace: args.workspace,
+                repo: args.repo,
                 report_path: args.report_path,
                 max_stdout_bytes: args.max_stdout_bytes,
                 cross_review: args.cross_review,
@@ -427,6 +473,7 @@ async fn main() {
                 require_task_id: args.concurrent,
                 base_head: None,
                 launch_stagger_ms,
+                idle_timeout_sec,
                 cancel_token: None,
                 dispatch_paused: None,
             }))
