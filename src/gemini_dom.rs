@@ -1447,6 +1447,14 @@ async fn wait_settled_model_option_point(
     Ok(None)
 }
 
+fn resolve_model_picker_wait_ms() -> u64 {
+    std::env::var("GEMLATCH_MODEL_PICKER_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(5000)
+        .clamp(0, 15_000)
+}
+
 pub async fn ensure_web_model_candidates(
     cdp: &CdpClient,
     selectors: &DomSelectors,
@@ -1460,6 +1468,24 @@ pub async fn ensure_web_model_candidates(
         return Ok(initial.web_model.unwrap_or_else(|| first.clone()));
     }
     cdp.bring_to_front().await?;
+    if initial.web_model.is_none() {
+        let wait_ms = resolve_model_picker_wait_ms();
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        while tokio::time::Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let probe = probe_unblocked_page(cdp, selectors).await?;
+            if web_model_matches(probe.web_model.as_deref(), first) {
+                return Ok(probe.web_model.unwrap_or_else(|| first.clone()));
+            }
+            if probe.web_model.is_some()
+                || locate_model_picker_point(cdp, selectors, false)
+                    .await?
+                    .is_some()
+            {
+                break;
+            }
+        }
+    }
     let option_states = open_model_picker_options(cdp, selectors).await?;
     let last_available: Vec<String> = option_states.iter().map(|o| o.label.clone()).collect();
     let matching_candidates = pick_selectable_candidates(candidates, &option_states);
