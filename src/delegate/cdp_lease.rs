@@ -598,6 +598,16 @@ impl Drop for CdpUiDispatchGuard {
     }
 }
 
+const BREAKER_WINDOW_SECS: u64 = 120;
+const TRANSIENT_BREAKER_THRESHOLD: u32 = 2;
+const TRANSIENT_BREAKER_MAX_TTL_SECS: u64 = 25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BreakerSeverity {
+    Hard,
+    Transient,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CircuitBreakerState {
     pub cdp_port: u16,
@@ -605,6 +615,10 @@ pub struct CircuitBreakerState {
     pub reason: String,
     pub tripped_unix: u64,
     pub expires_unix: u64,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub window_expires_unix: u64,
 }
 
 fn circuit_breaker_path(dir: &Path, cdp_port: u16) -> PathBuf {
@@ -635,8 +649,11 @@ pub fn check_circuit_breaker_in_dir(dir: &Path, cdp_port: u16) -> Option<Circuit
     }
     let raw = fs::read_to_string(&path).ok()?;
     let state: CircuitBreakerState = serde_json::from_str(&raw).ok()?;
-    if state.expires_unix > unix_now() {
+    let now = unix_now();
+    if state.expires_unix > now {
         Some(state)
+    } else if state.window_expires_unix > now {
+        None
     } else {
         let _ = fs::remove_file(&path);
         None
@@ -659,22 +676,91 @@ pub fn trip_circuit_breaker_in_dir(
     exit_code: i32,
     reason: &str,
 ) {
+    let _ = record_circuit_breaker_failure_in_dir(
+        dir,
+        cdp_port,
+        ttl_sec,
+        exit_code,
+        reason,
+        BreakerSeverity::Hard,
+    );
+}
+
+pub fn record_circuit_breaker_failure(
+    cdp_port: u16,
+    exit_code: i32,
+    reason: &str,
+    severity: BreakerSeverity,
+) -> bool {
+    let ttl_sec = circuit_breaker_ttl_secs();
     if ttl_sec == 0 {
-        return;
+        return false;
+    }
+    let dir = default_lease_dir(cdp_port);
+    record_circuit_breaker_failure_in_dir(&dir, cdp_port, ttl_sec, exit_code, reason, severity)
+}
+
+pub fn record_circuit_breaker_failure_in_dir(
+    dir: &Path,
+    cdp_port: u16,
+    ttl_sec: u64,
+    exit_code: i32,
+    reason: &str,
+    severity: BreakerSeverity,
+) -> bool {
+    if ttl_sec == 0 {
+        return false;
     }
     let Ok(canonical_dir) = make_directory(dir) else {
-        return;
+        return false;
     };
+    let path = circuit_breaker_path(&canonical_dir, cdp_port);
     let now = unix_now();
+    let prev = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.file_type().is_file() && m.len() <= MAX_LEASE_RECORD_BYTES as u64)
+        .and_then(|_| fs::read_to_string(&path).ok())
+        .and_then(|raw| serde_json::from_str::<CircuitBreakerState>(&raw).ok())
+        .filter(|s| s.expires_unix > now || s.window_expires_unix > now);
+    let prev_expires = prev.as_ref().map_or(0, |s| s.expires_unix);
+    let count = prev.map_or(1, |s| s.consecutive_failures.saturating_add(1));
+    let threshold = match severity {
+        BreakerSeverity::Hard => 1,
+        BreakerSeverity::Transient => TRANSIENT_BREAKER_THRESHOLD,
+    };
+    let tripped = count >= threshold;
+    let expires_unix = if tripped {
+        let effective_ttl = match severity {
+            BreakerSeverity::Hard => ttl_sec,
+            BreakerSeverity::Transient => ttl_sec.min(TRANSIENT_BREAKER_MAX_TTL_SECS),
+        };
+        now.saturating_add(effective_ttl).max(prev_expires)
+    } else {
+        prev_expires
+    };
+    let window_expires_unix = expires_unix.max(now).saturating_add(BREAKER_WINDOW_SECS);
     let trimmed: String = reason.chars().take(240).collect();
     let state = CircuitBreakerState {
         cdp_port,
         exit_code,
         reason: trimmed,
         tripped_unix: now,
-        expires_unix: now.saturating_add(ttl_sec),
+        expires_unix,
+        consecutive_failures: count,
+        window_expires_unix,
     };
-    let _ = write_json(&circuit_breaker_path(&canonical_dir, cdp_port), &state);
+    let _ = write_json(&path, &state);
+    tripped || expires_unix > now
+}
+
+pub fn reset_circuit_breaker(cdp_port: u16) {
+    let dir = default_lease_dir(cdp_port);
+    reset_circuit_breaker_in_dir(&dir, cdp_port);
+}
+
+pub fn reset_circuit_breaker_in_dir(dir: &Path, cdp_port: u16) {
+    let path = circuit_breaker_path(dir, cdp_port);
+    let _ = fs::remove_file(path);
 }
 
 #[cfg(test)]
@@ -949,11 +1035,101 @@ mod tests {
             reason: "stale".into(),
             tripped_unix: 1,
             expires_unix: unix_now().saturating_sub(1),
+            consecutive_failures: 1,
+            window_expires_unix: 0,
         };
         let path = circuit_breaker_path(dir.path(), 9222);
         write_json(&path, &expired).unwrap();
         assert!(check_circuit_breaker_in_dir(dir.path(), 9222).is_none());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn circuit_breaker_transient_requires_two_failures_and_caps_ttl() {
+        let dir = tempdir().unwrap();
+        let path = circuit_breaker_path(dir.path(), 9222);
+
+        let tripped1 = record_circuit_breaker_failure_in_dir(
+            dir.path(),
+            9222,
+            60,
+            13,
+            "ui mode none",
+            BreakerSeverity::Transient,
+        );
+        assert!(!tripped1);
+        assert!(check_circuit_breaker_in_dir(dir.path(), 9222).is_none());
+        assert!(path.exists());
+
+        let now = unix_now();
+        let tripped2 = record_circuit_breaker_failure_in_dir(
+            dir.path(),
+            9222,
+            60,
+            13,
+            "ui mode none again",
+            BreakerSeverity::Transient,
+        );
+        assert!(tripped2);
+        let active = check_circuit_breaker_in_dir(dir.path(), 9222).expect("active after 2nd");
+        assert_eq!(active.consecutive_failures, 2);
+        assert!(active.expires_unix <= now + TRANSIENT_BREAKER_MAX_TTL_SECS + 1);
+    }
+
+    #[test]
+    fn circuit_breaker_reset_clears_transient_count() {
+        let dir = tempdir().unwrap();
+        assert!(!record_circuit_breaker_failure_in_dir(
+            dir.path(),
+            9222,
+            60,
+            13,
+            "transient 1",
+            BreakerSeverity::Transient,
+        ));
+        reset_circuit_breaker_in_dir(dir.path(), 9222);
+        assert!(!circuit_breaker_path(dir.path(), 9222).exists());
+        assert!(!record_circuit_breaker_failure_in_dir(
+            dir.path(),
+            9222,
+            60,
+            13,
+            "transient after reset",
+            BreakerSeverity::Transient,
+        ));
+        assert!(check_circuit_breaker_in_dir(dir.path(), 9222).is_none());
+    }
+
+    #[test]
+    fn circuit_breaker_hard_trips_immediately_with_full_ttl() {
+        let dir = tempdir().unwrap();
+        let now = unix_now();
+        assert!(record_circuit_breaker_failure_in_dir(
+            dir.path(),
+            9222,
+            60,
+            12,
+            "send_state_unknown",
+            BreakerSeverity::Hard,
+        ));
+        let active = check_circuit_breaker_in_dir(dir.path(), 9222).expect("hard trip");
+        assert_eq!(active.consecutive_failures, 1);
+        assert!(active.expires_unix >= now + 59);
+    }
+
+    #[test]
+    fn circuit_breaker_legacy_json_deserializes() {
+        let dir = tempdir().unwrap();
+        let path = circuit_breaker_path(dir.path(), 9222);
+        let future = unix_now().saturating_add(45);
+        let legacy = format!(
+            r#"{{"cdp_port":9222,"exit_code":12,"reason":"legacy","tripped_unix":1,"expires_unix":{future}}}"#
+        );
+        fs::write(&path, legacy).unwrap();
+        let active = check_circuit_breaker_in_dir(dir.path(), 9222).expect("legacy active");
+        assert_eq!(active.consecutive_failures, 0);
+        assert_eq!(active.window_expires_unix, 0);
+        assert_eq!(active.reason, "legacy");
     }
 
     #[tokio::test]

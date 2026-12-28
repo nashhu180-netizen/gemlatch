@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::attach::{AttachmentPolicy, WorkspaceInfoResponse, resolve_attachments};
 use super::cdp_lease::{
-    CdpUiDispatchGuard, DispatchPriority, check_circuit_breaker, trip_circuit_breaker,
+    BreakerSeverity, CdpUiDispatchGuard, DispatchPriority, check_circuit_breaker,
+    record_circuit_breaker_failure, reset_circuit_breaker,
 };
 
 use super::monitor::{Observation, observe_page, observe_reply, observe_task};
@@ -1121,6 +1122,22 @@ pub(super) async fn execute_prepared(
         }
     };
     let ui_hold_started = Instant::now();
+    if let Some(state) = check_circuit_breaker(opts.cdp_port) {
+        let remaining = state.expires_unix.saturating_sub(unix_now());
+        drop(ui_guard);
+        if opened_new_tab {
+            let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
+        }
+        handle_dispatch_error(&opts, &task_id, false).await;
+        return Err(DelegateError::new(
+            DelegateErrorKind::CdpUnavailable,
+            format!(
+                "CDP circuit breaker active ({remaining}s remaining) after exit_code={}: {}; set GEMLATCH_CIRCUIT_BREAKER_SEC=0 to bypass",
+                state.exit_code, state.reason
+            ),
+        )
+        .with_send_phase("not_sent"));
+    }
     // Best-effort bring tab forward so Chrome does not throttle cold-start hydration.
     let _ = activate_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
     let connect_started = Instant::now();
@@ -1208,6 +1225,7 @@ pub(super) async fn execute_prepared(
             ));
         }
         Some(Ok(baseline)) => {
+            reset_circuit_breaker(opts.cdp_port);
             page.web_meta.send_phase = Some("sent".into());
             page.web_meta.target_id = Some(target.id.clone());
             ui_guard.release_after_send(opts.launch_stagger_ms).await;
@@ -1259,11 +1277,28 @@ pub(super) async fn execute_prepared(
             {
                 pause.cancel();
             }
-            if err.send_phase.as_deref() == Some("send_state_unknown")
-                || matches!(err.kind.exit_code(), 12 | 13)
-            {
-                trip_circuit_breaker(opts.cdp_port, err.kind.exit_code(), &err.message);
-                ui_guard.release_after_send(opts.launch_stagger_ms).await;
+            let send_unknown = err.send_phase.as_deref() == Some("send_state_unknown");
+            if send_unknown || matches!(err.kind.exit_code(), 12 | 13) {
+                let severity = if send_unknown
+                    || (err.kind.exit_code() == 12
+                        && !(err.message.contains("did not become ready")
+                            || err.message.contains("timed out")))
+                {
+                    BreakerSeverity::Hard
+                } else {
+                    BreakerSeverity::Transient
+                };
+                let tripped = record_circuit_breaker_failure(
+                    opts.cdp_port,
+                    err.kind.exit_code(),
+                    &err.message,
+                    severity,
+                );
+                if tripped || send_unknown {
+                    ui_guard.release_after_send(opts.launch_stagger_ms).await;
+                } else {
+                    drop(ui_guard);
+                }
             } else {
                 drop(ui_guard);
             }
@@ -1392,6 +1427,7 @@ impl DelegatePage<'_> {
         let has_gates = opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty();
         let mut interactive_ready_streak: u8 = 0;
         let mut complete_without_gates_since: Option<Instant> = None;
+        let mut input_ready_without_gates_since: Option<Instant> = None;
         let mut baseline = loop {
             if opts
                 .dispatch_paused
@@ -1482,9 +1518,20 @@ impl DelegatePage<'_> {
                         web_meta.web_model = probe.web_model;
                         break baseline;
                     }
+                    if has_gates && !gates_mounted {
+                        let first_seen =
+                            *input_ready_without_gates_since.get_or_insert_with(Instant::now);
+                        if first_seen.elapsed() >= Duration::from_secs(12) {
+                            let baseline = ReplyBaseline::from(&probe);
+                            web_meta.ui_mode = probe.ui_mode;
+                            web_meta.web_model = probe.web_model;
+                            break baseline;
+                        }
+                    }
                 }
             } else {
                 interactive_ready_streak = 0;
+                input_ready_without_gates_since = None;
             }
             if Instant::now() >= ready_deadline {
                 return Err(StartError::Delegate(DelegateError::new(
@@ -1511,6 +1558,7 @@ impl DelegatePage<'_> {
             resolve_layout_retries()
         };
         for layout_attempt in 0..=max_layout_retries {
+            let mut should_reload = false;
             if let Some(req_mode) = opts.ui_mode.as_deref() {
                 if opts.continue_chat && web_meta.ui_mode.is_none() {
                     let saved_mode = session.and_then(|s| s.ui_mode.as_deref());
@@ -1525,15 +1573,19 @@ impl DelegatePage<'_> {
                         )));
                     }
                 } else {
-                    web_meta.ui_mode = Some(
-                        ensure_ui_mode(cdp, selectors, req_mode)
-                            .await
-                            .map_err(StartError::from_dom)?,
-                    );
+                    match ensure_ui_mode(cdp, selectors, req_mode).await {
+                        Ok(mode) => web_meta.ui_mode = Some(mode),
+                        Err(DomError::UiModeMismatch { observed: None, .. })
+                            if !opts.continue_chat && layout_attempt < max_layout_retries =>
+                        {
+                            should_reload = true;
+                        }
+                        Err(err) => return Err(StartError::from_dom(err)),
+                    }
                 }
             }
 
-            if !opts.web_model_candidates.is_empty() {
+            if !should_reload && !opts.web_model_candidates.is_empty() {
                 match ensure_web_model_candidates(cdp, selectors, &opts.web_model_candidates).await
                 {
                     Ok(model) => {
@@ -1543,25 +1595,36 @@ impl DelegatePage<'_> {
                     Err(DomError::ModelUnverifiable { .. })
                         if !opts.continue_chat && layout_attempt < max_layout_retries =>
                     {
-                        let _ = cdp.reload(true).await;
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        let reload_deadline = Instant::now() + Duration::from_secs(15);
-                        while Instant::now() < reload_deadline {
-                            if let Ok(probe) = probe_unblocked_page(cdp, selectors).await
-                                && probe.input_ready
-                            {
-                                web_meta.ui_mode = probe.ui_mode;
-                                web_meta.web_model = probe.web_model;
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(400)).await;
-                        }
-                        continue;
+                        should_reload = true;
                     }
                     Err(err) => return Err(StartError::from_dom(err)),
                 }
-            } else {
+            } else if !should_reload {
                 break;
+            }
+
+            if should_reload {
+                let _ = cdp.reload(true).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let reload_deadline = Instant::now() + Duration::from_secs(15);
+                let mut input_ready_since: Option<Instant> = None;
+                while Instant::now() < reload_deadline {
+                    if let Ok(probe) = probe_unblocked_page(cdp, selectors).await
+                        && probe.input_ready
+                    {
+                        let gates_ready = opts.ui_mode.is_none() || probe.ui_mode.is_some();
+                        let waited = input_ready_since
+                            .get_or_insert_with(Instant::now)
+                            .elapsed();
+                        if gates_ready || waited >= Duration::from_secs(3) {
+                            web_meta.ui_mode = probe.ui_mode;
+                            web_meta.web_model = probe.web_model;
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                continue;
             }
         }
 
