@@ -423,7 +423,9 @@ pub(super) async fn select_or_open_leased_tab(
     }
     // Reuse an already-hydrated idle fresh `/app` landing tab when available to avoid
     // cold-booting heavy Gemini landing pages and piling up orphan tabs.
+    // Prefer a pre-warmed tab with `ui_mode` already mounted over a cold `/app` tab.
     const MAX_LIVE_TAB_CHECKS: usize = 3;
+    let mut cold_fallback: Option<(CdpTarget, CdpTargetLease)> = None;
     for candidate in pages
         .iter()
         .filter(|t| is_fresh_gemini_app_url(&t.url))
@@ -464,9 +466,19 @@ pub(super) async fn select_or_open_leased_tab(
             && !probe.rate_limited
             && idle_tab_input_is_empty(&cdp, selectors).await
         {
-            return Ok(((*candidate).clone(), false, false, lease));
+            if probe.ui_mode.is_some() {
+                drop(cold_fallback);
+                return Ok(((*candidate).clone(), false, false, lease));
+            }
+            if cold_fallback.is_none() {
+                cold_fallback = Some(((*candidate).clone(), lease));
+                continue;
+            }
         }
         drop(lease);
+    }
+    if let Some((tab, lease)) = cold_fallback {
+        return Ok((tab, false, false, lease));
     }
     let _ui_guard = CdpUiDispatchGuard::acquire_with_priority(
         cdp_port,

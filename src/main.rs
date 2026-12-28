@@ -6,9 +6,10 @@ use std::sync::Arc;
 use clap::Parser;
 use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
-    DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
-    run_batch_cancel, run_batch_status, run_delegate, run_delegate_batch, run_delegate_worker,
-    run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
+    DoctorOptions, OutputFormat, PoolPrepareOptions, TaskSubmitOptions, emit_error_json,
+    parse_web_model_candidates, run_batch_cancel, run_batch_status, run_delegate,
+    run_delegate_batch, run_delegate_worker, run_doctor, run_pool_prepare, run_pool_prune,
+    run_pool_status, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
     run_workspace_get, run_workspace_set,
 };
 use gemlatch::exec::AllowlistExecutor;
@@ -549,6 +550,38 @@ async fn main() {
                 dry_run: args.dry_run,
                 force: args.force,
             });
+            std::process::exit(code);
+        }
+        Some(Commands::Pool { action }) => {
+            let code = match action {
+                PoolAction::Prepare {
+                    cdp_port,
+                    count,
+                    ui_mode,
+                    web_model,
+                    ready_timeout_sec,
+                    selectors,
+                } => {
+                    run_pool_prepare(PoolPrepareOptions {
+                        cdp_port,
+                        count,
+                        ui_mode,
+                        web_model,
+                        ready_timeout_sec,
+                        selectors_path: selectors,
+                    })
+                    .await
+                }
+                PoolAction::Status {
+                    cdp_port,
+                    selectors,
+                } => run_pool_status(cdp_port, selectors.as_deref()).await,
+                PoolAction::Prune {
+                    cdp_port,
+                    keep,
+                    selectors,
+                } => run_pool_prune(cdp_port, keep, selectors.as_deref()).await,
+            };
             std::process::exit(code);
         }
         Some(Commands::Task { action }) => {

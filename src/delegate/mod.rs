@@ -6,6 +6,7 @@ pub mod cdp_lease;
 mod doctor;
 pub mod merge;
 mod monitor;
+pub mod pool;
 mod report;
 mod review;
 mod session;
@@ -24,6 +25,7 @@ pub use batch::{
     serialize_bounded_batch_json,
 };
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
+pub use pool::{PoolPrepareOptions, run_pool_prepare, run_pool_prune, run_pool_status};
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use report::{save_report_copy_result, update_managed_full_report};
 pub use review::{CrossReviewSummary, parse_review_findings};

@@ -125,6 +125,11 @@ pub(super) enum Commands {
         #[command(subcommand)]
         action: TaskAction,
     },
+    /// Manage the pre-warmed idle Gemini Web `/app` tab pool.
+    Pool {
+        #[command(subcommand)]
+        action: PoolAction,
+    },
     /// Inspect or hot-switch the active workspace root on a running local gateway.
     Workspace {
         #[command(subcommand)]
@@ -488,6 +493,45 @@ pub(super) enum TaskAction {
         review_feedback: Option<String>,
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum PoolAction {
+    /// Pre-open and hydrate idle `/app` tabs outside the dispatch lock.
+    Prepare {
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        /// Target number of warm idle tabs (clamped to 1..=3).
+        #[arg(long, default_value_t = gemlatch::delegate::pool::DEFAULT_POOL_TARGET)]
+        count: usize,
+        /// Optional UI mode to pre-select (e.g. "task" or "chat").
+        #[arg(long)]
+        ui_mode: Option<String>,
+        /// Optional best-effort Web model to pre-select (e.g. "Neon").
+        #[arg(long)]
+        web_model: Option<String>,
+        /// Per-tab hydration timeout in seconds.
+        #[arg(long, default_value_t = 45)]
+        ready_timeout_sec: u64,
+        #[arg(long)]
+        selectors: Option<PathBuf>,
+    },
+    /// Inspect warm, cold/draft, leased, and conversation tabs on Chrome CDP.
+    Status {
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        #[arg(long)]
+        selectors: Option<PathBuf>,
+    },
+    /// Close excess unleased empty fresh `/app` tabs while keeping at least `keep` warm tabs.
+    Prune {
+        #[arg(long, default_value_t = 9222)]
+        cdp_port: u16,
+        #[arg(long, default_value_t = gemlatch::delegate::pool::DEFAULT_POOL_TARGET)]
+        keep: usize,
+        #[arg(long)]
+        selectors: Option<PathBuf>,
     },
 }
 
