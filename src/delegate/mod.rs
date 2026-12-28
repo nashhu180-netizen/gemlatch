@@ -104,6 +104,7 @@ pub struct DelegateError {
     pub message: String,
     pub retry_after_sec: Option<u64>,
     pub send_phase: Option<String>,
+    pub target_id: Option<String>,
 }
 
 impl DelegateError {
@@ -113,11 +114,17 @@ impl DelegateError {
             message: message.into(),
             retry_after_sec: None,
             send_phase: None,
+            target_id: None,
         }
     }
 
     pub fn with_send_phase(mut self, phase: impl Into<String>) -> Self {
         self.send_phase = Some(phase.into());
+        self
+    }
+
+    pub fn with_target_id(mut self, target_id: impl Into<String>) -> Self {
+        self.target_id = Some(target_id.into());
         self
     }
 }
@@ -684,6 +691,9 @@ pub fn emit_error_json(err: &DelegateError) -> String {
     }
     if let Some(phase) = &err.send_phase {
         value["send_phase"] = phase.clone().into();
+    }
+    if let Some(tid) = &err.target_id {
+        value["target_id"] = tid.clone().into();
     }
     value.to_string()
 }

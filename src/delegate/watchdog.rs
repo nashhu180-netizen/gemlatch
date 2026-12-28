@@ -1250,7 +1250,10 @@ pub(super) async fn execute_prepared(
                 dispatch_wait_started,
             ));
         }
-        Some(Err(StartError::Delegate(err))) => {
+        Some(Err(StartError::Delegate(mut err))) => {
+            if err.target_id.is_none() {
+                err.target_id = Some(target.id.clone());
+            }
             if super::batch::is_blocking_batch_exit(err.kind.exit_code())
                 && let Some(pause) = &opts.dispatch_paused
             {

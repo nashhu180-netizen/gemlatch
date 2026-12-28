@@ -251,6 +251,7 @@ fn failure_report(id: &str, error: &DelegateError) -> DelegateReport {
         summary: error.message.clone(),
         retry_after_sec: error.retry_after_sec,
         send_phase: error.send_phase.clone(),
+        target_id: error.target_id.clone(),
         ..Default::default()
     }
 }
@@ -426,4 +427,30 @@ pub(super) fn rate_limit_error(seconds: u64) -> DelegateError {
     );
     error.retry_after_sec = Some(seconds);
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delegate_error_target_id_propagates_to_json_and_failure_report() {
+        let err = DelegateError::new(
+            DelegateErrorKind::CdpUnavailable,
+            "failed to confirm trigger prompt",
+        )
+        .with_send_phase("send_state_unknown")
+        .with_target_id("2F3F1A3DACA66968B21812932DFF9915");
+
+        let json: serde_json::Value = serde_json::from_str(&emit_error_json(&err)).unwrap();
+        assert_eq!(json["send_phase"], "send_state_unknown");
+        assert_eq!(json["target_id"], "2F3F1A3DACA66968B21812932DFF9915");
+
+        let report = failure_report("t_test", &err);
+        assert_eq!(report.send_phase.as_deref(), Some("send_state_unknown"));
+        assert_eq!(
+            report.target_id.as_deref(),
+            Some("2F3F1A3DACA66968B21812932DFF9915")
+        );
+    }
 }

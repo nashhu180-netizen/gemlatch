@@ -376,7 +376,7 @@ async fn probe_page_inner(
             const userMessages = Array.from(document.querySelectorAll('user-query,[data-test-id="user-query"]'))
                 .filter(n => !n.parentElement?.closest('user-query,[data-test-id="user-query"]'));
             const lastUserText = userMessages.at(-1)?.innerText || '';
-            const lastUserTaskId = lastUserText.match(/task_id="(task_[a-z0-9_]+)"/i)?.[1] || null;
+            const lastUserTaskId = lastUserText.match(/task_id="(t(?:ask)?_[a-z0-9_]+)"/i)?.[1] || null;
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
                 && (control.sameInputRegion || control.sameMain || control.fallbackPair));
@@ -756,9 +756,12 @@ pub(crate) async fn submit_prepared_prompt(
     let mut before = probe_unblocked_page(cdp, selectors).await?;
     guard_prompt_page(&before, &prepared.url, false)?;
     if !before.send_enabled {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        before = probe_unblocked_page(cdp, selectors).await?;
-        guard_prompt_page(&before, &prepared.url, false)?;
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while !before.send_enabled && tokio::time::Instant::now() < ready_deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            before = probe_unblocked_page(cdp, selectors).await?;
+            guard_prompt_page(&before, &prepared.url, false)?;
+        }
     }
     if !before.send_enabled {
         return Err(DomError::DispatchBlocked("the send button is disabled"));
@@ -1000,22 +1003,39 @@ async fn mention_selected(
     Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
 }
 
-async fn click_send_button(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-    prepared: &PreparedPrompt,
-) -> Result<bool, DomError> {
-    let sel_json = serde_json::json!({
-        "input": selectors.input,
-        "stop_button": selectors.stop_button,
-        "send_button": selectors.send_button,
-    });
-    let expected_url = serde_json::to_string(&prepared.url).expect("URL can be encoded");
-    let expected_text = serde_json::to_string(&prepared.text).expect("prompt can be encoded");
-    let has_mention = prepared.has_mention;
-    let script = format!(
-        r#"(() => {{
-            {VISIBILITY_HELPER}
+#[derive(Clone, Copy, Debug)]
+struct SendButtonRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    settled: bool,
+}
+
+fn extract_send_button_rect(val: &serde_json::Value) -> Option<SendButtonRect> {
+    let obj = val.as_object()?;
+    let x = obj.get("x")?.as_f64()?;
+    let y = obj.get("y")?.as_f64()?;
+    let w = obj.get("w")?.as_f64()?;
+    let h = obj.get("h")?.as_f64()?;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let settled = obj
+        .get("settled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Some(SendButtonRect { x, y, w, h, settled })
+}
+
+fn send_guard_preamble(
+    sel_json: &serde_json::Value,
+    expected_url: &str,
+    expected_text: &str,
+    has_mention: bool,
+) -> String {
+    format!(
+        r#"{VISIBILITY_HELPER}
             const sel = {sel_json};
             const actual = new URL(location.href);
             const expected = new URL({expected_url});
@@ -1037,27 +1057,174 @@ async fn click_send_button(
             const text = normal(input.innerText || '');
             const prompt = normal({expected_text});
             if (!prompt || (text !== prompt && (!{has_mention} || !text.endsWith(' ' + prompt)))) return false;
-            for (const q of sel.send_button) {{
+            const findSendBtn = () => {{
+                for (const q of sel.send_button) {{
+                    for (const btn of document.querySelectorAll(q)) {{
+                        if (isVis(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
+                            return btn;
+                        }}
+                    }}
+                }}
+                return null;
+            }};"#
+    )
+}
+
+async fn locate_settled_send_button(
+    cdp: &CdpClient,
+    locate_script: &str,
+) -> Result<Option<SendButtonRect>, DomError> {
+    // Also returns Err? No: distinguish boolean mock fast-path at caller.
+    let val = cdp.eval_json(locate_script).await?;
+    Ok(extract_send_button_rect(&val))
+}
+
+async fn wait_for_settled_send_button(
+    cdp: &CdpClient,
+    locate_script: &str,
+    initial: SendButtonRect,
+) -> Result<Option<SendButtonRect>, DomError> {
+    let mut prev = initial;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let val = cdp.eval_json(locate_script).await?;
+        if val.as_bool() == Some(false) {
+            return Ok(None);
+        }
+        let Some(cur) = extract_send_button_rect(&val) else {
+            return Ok(Some(prev));
+        };
+        if prev.settled
+            && cur.settled
+            && (cur.x - prev.x).abs() < 1.0
+            && (cur.y - prev.y).abs() < 1.0
+            && (cur.w - prev.w).abs() < 1.0
+            && (cur.h - prev.h).abs() < 1.0
+        {
+            return Ok(Some(cur));
+        }
+        prev = cur;
+    }
+    Ok(Some(prev))
+}
+
+async fn arm_send_click_listener(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
+    let sel_json = serde_json::to_string(&selectors.send_button).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            window.__gemlatchSendClickFired = false;
+            for (const q of {sel_json}) {{
                 for (const btn of document.querySelectorAll(q)) {{
                     if (isVis(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
-                        btn.scrollIntoView({{ block: 'center', inline: 'center' }});
-                        const r = btn.getBoundingClientRect();
-                        if (r.width > 0 && r.height > 0) {{
-                            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
-                        }}
+                        btn.addEventListener('click', () => {{ window.__gemlatchSendClickFired = true; }}, {{ capture: true, once: true }});
+                        return true;
                     }}
                 }}
             }}
             return false;
         }})()"#
     );
-    let val = cdp.eval_json(&script).await?;
-    if let Some((x, y)) = extract_point(&val) {
-        let _ = cdp.bring_to_front().await;
-        cdp.mouse_click(x, y).await?;
+    let _ = cdp.eval_json(&script).await?;
+    Ok(())
+}
+
+async fn send_click_fired(cdp: &CdpClient) -> Result<bool, DomError> {
+    let val = cdp
+        .eval_json("Boolean(window.__gemlatchSendClickFired)")
+        .await?;
+    Ok(val.as_bool().unwrap_or(false))
+}
+
+async fn click_send_button(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    prepared: &PreparedPrompt,
+) -> Result<bool, DomError> {
+    let _ = cdp.bring_to_front().await;
+    let sel_json = serde_json::json!({
+        "input": selectors.input,
+        "stop_button": selectors.stop_button,
+        "send_button": selectors.send_button,
+    });
+    let expected_url = serde_json::to_string(&prepared.url).expect("URL can be encoded");
+    let expected_text = serde_json::to_string(&prepared.text).expect("prompt can be encoded");
+    let has_mention = prepared.has_mention;
+    let preamble = send_guard_preamble(&sel_json, &expected_url, &expected_text, has_mention);
+    let locate_script = format!(
+        r#"(() => {{
+            {preamble}
+            const btn = findSendBtn();
+            if (!btn) return false;
+            btn.scrollIntoView({{ block: 'center', inline: 'center' }});
+            const r = btn.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            let fullOpacity = true;
+            let p = btn;
+            for (let i = 0; i < 6 && p; i++, p = p.parentElement) {{
+                const op = parseFloat(getComputedStyle(p).opacity);
+                if (Number.isFinite(op) && op < 0.99) {{
+                    fullOpacity = false;
+                    break;
+                }}
+            }}
+            const topEl = document.elementFromPoint(cx, cy);
+            const hit = !!(topEl && (topEl === btn || btn.contains(topEl)));
+            return {{ x: cx, y: cy, w: r.width, h: r.height, settled: fullOpacity && r.width >= 16 && r.height >= 16 && hit }};
+        }})()"#
+    );
+
+    let first_val = cdp.eval_json(&locate_script).await?;
+    if let Some(flag) = first_val.as_bool() {
+        return Ok(flag);
+    }
+    let Some(first_rect) = extract_send_button_rect(&first_val) else {
+        return Ok(false);
+    };
+    let Some(rect) = wait_for_settled_send_button(cdp, &locate_script, first_rect).await? else {
+        return Ok(false);
+    };
+
+    // Attempt 1: trusted CDP mouse click with zero-double-send capture listener verification.
+    arm_send_click_listener(cdp, selectors).await?;
+    cdp.mouse_click(rect.x, rect.y).await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    if send_click_fired(cdp).await? {
         return Ok(true);
     }
-    Ok(val.as_bool().unwrap_or(false))
+
+    // Attempt 2 (safe because capture listener proved btn never received a click).
+    let _ = cdp.bring_to_front().await;
+    let Some(retry_initial) = locate_settled_send_button(cdp, &locate_script).await? else {
+        return Ok(false);
+    };
+    let Some(retry_rect) = wait_for_settled_send_button(cdp, &locate_script, retry_initial).await?
+    else {
+        return Ok(false);
+    };
+    arm_send_click_listener(cdp, selectors).await?;
+    cdp.mouse_click(retry_rect.x, retry_rect.y).await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    if send_click_fired(cdp).await? {
+        return Ok(true);
+    }
+
+    // Final guarded JS fallback if compositor dropped both trusted CDP mouse events.
+    let fallback_script = format!(
+        r#"(() => {{
+            if (window.__gemlatchSendClickFired) return true;
+            {preamble}
+            const btn = findSendBtn();
+            if (!btn) return false;
+            btn.click();
+            return true;
+        }})()"#
+    );
+    let fallback_val = cdp.eval_json(&fallback_script).await?;
+    Ok(fallback_val.as_bool().unwrap_or(false))
 }
 
 async fn input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {
@@ -1937,6 +2104,38 @@ mod tests {
             !send_observed(&bound, &after, &prepared),
             "a bound chat may not switch to a different chat"
         );
+        // Short `t_<hex>` task IDs must also confirm a newly created conversation.
+        let before_short = PageProbe {
+            url: "https://gemini.google.com/app?hl=en".into(),
+            ..Default::default()
+        };
+        let prepared_short = PreparedPrompt {
+            url: before_short.url.clone(),
+            text: "Call task_id=\"t_76193ee3c86e7e380b9909bc35ababe4\"".into(),
+            has_mention: false,
+        };
+        let after_short = PageProbe {
+            url: "https://gemini.google.com/app/abc123def?hl=en".into(),
+            user_message_count: 1,
+            last_user_task_id: Some("t_76193ee3c86e7e380b9909bc35ababe4".into()),
+            ..Default::default()
+        };
+        assert!(send_observed(&before_short, &after_short, &prepared_short));
+    }
+
+    #[test]
+    fn extract_send_button_rect_reads_settled_flag() {
+        let settled = serde_json::json!({ "x": 100.0, "y": 200.0, "w": 32.0, "h": 32.0, "settled": true });
+        let rect = extract_send_button_rect(&settled).unwrap();
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (100.0, 200.0, 32.0, 32.0));
+        assert!(rect.settled);
+
+        let mid = serde_json::json!({ "x": 100.0, "y": 200.0, "w": 12.0, "h": 12.0, "settled": false });
+        let mid_rect = extract_send_button_rect(&mid).unwrap();
+        assert!(!mid_rect.settled);
+
+        assert!(extract_send_button_rect(&serde_json::json!(true)).is_none());
+        assert!(extract_send_button_rect(&serde_json::json!(false)).is_none());
     }
 
     #[test]

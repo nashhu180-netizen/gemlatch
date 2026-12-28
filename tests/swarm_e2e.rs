@@ -685,7 +685,9 @@ impl MockSwarmCdp {
                             }
                             "Runtime.evaluate" => {
                                 let expr = req["params"]["expression"].as_str().unwrap_or("");
-                                if expr.contains("btn.click()") {
+                                if expr.contains("sel.send_button")
+                                    && expr.contains("btn.scrollIntoView(")
+                                {
                                     let dispatch_tid = {
                                         let mut st = state.lock().unwrap();
                                         st.total_sends += 1;

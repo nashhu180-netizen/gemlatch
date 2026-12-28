@@ -1688,7 +1688,7 @@ fn item_from_error(
         retry_after_sec: err.retry_after_sec,
         prompt_truncated_bytes,
         model_source,
-        target_id: None,
+        target_id: err.target_id.clone(),
         isolation_branch: None,
         commit_sha: None,
         send_phase: err.send_phase.clone(),
