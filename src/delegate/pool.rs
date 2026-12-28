@@ -165,6 +165,20 @@ async fn probe_tab_quick(ws_url: &str, selectors: &DomSelectors) -> Option<PageP
         .ok()
 }
 
+fn pool_lease_task_id(target_id: &str) -> String {
+    let hex: String = target_id
+        .bytes()
+        .filter(|b| b.is_ascii_hexdigit())
+        .take(32)
+        .map(|b| (b as char).to_ascii_lowercase())
+        .collect();
+    if hex.is_empty() {
+        "t_00000000".to_owned()
+    } else {
+        format!("t_{hex}")
+    }
+}
+
 async fn scan_pool_tabs(
     cdp_port: u16,
     selectors: &DomSelectors,
@@ -196,13 +210,12 @@ async fn scan_pool_tabs(
         let probe_lease = match CdpTargetLease::try_acquire(
             cdp_port,
             &tab.id,
-            &format!("pool_probe_{}", tab.id),
+            &pool_lease_task_id(&tab.id),
             None,
             15,
         ) {
             Ok(Some(lease)) => Some(lease),
-            Ok(None) => None,
-            Err(_) => None,
+            Ok(None) | Err(_) => None,
         };
         if probe_lease.is_none() {
             infos.push(PoolTabInfo {
@@ -434,7 +447,7 @@ pub async fn run_pool_prepare(opts: PoolPrepareOptions) -> i32 {
         let Some(lease) = CdpTargetLease::try_acquire(
             opts.cdp_port,
             &info.id,
-            &format!("pool_warm_{}", info.id),
+            &pool_lease_task_id(&info.id),
             None,
             POOL_LEASE_TTL_SEC,
         )
@@ -496,21 +509,27 @@ pub async fn run_pool_prepare(opts: PoolPrepareOptions) -> i32 {
             }
         };
         opened += 1;
-        let lease = CdpTargetLease::try_acquire(
+        let lease_res = CdpTargetLease::try_acquire(
             opts.cdp_port,
             &tab.id,
-            &format!("pool_warm_{}", tab.id),
+            &pool_lease_task_id(&tab.id),
             None,
             POOL_LEASE_TTL_SEC,
-        )
-        .ok()
-        .flatten();
+        );
         // Release UI lock before waiting for cold hydration so live tasks are not blocked.
         drop(ui_guard);
 
-        let Some(lease) = lease else {
-            warnings.push(format!("tab {} claimed by another worker during warm", tab.id));
-            continue;
+        let lease = match lease_res {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                warnings.push(format!("tab {} claimed by another worker during warm", tab.id));
+                continue;
+            }
+            Err(err) => {
+                failed += 1;
+                warnings.push(format!("tab {} lease failed: {err}", tab.id));
+                continue;
+            }
         };
         let Some(ws) = tab.web_socket_debugger_url.as_deref() else {
             drop(lease);
@@ -670,5 +689,13 @@ mod tests {
         // Never close the last remaining page tab.
         let single = vec![("only".into(), PoolTabKind::WarmIdle, true)];
         assert!(select_prune_targets(&single, 0, 1).is_empty());
+    }
+
+    #[test]
+    fn pool_lease_task_id_satisfies_validate_task_id() {
+        let id = pool_lease_task_id("63064988663937E93793E59F12388F75");
+        assert!(crate::runtime_state::validate_task_id(&id).is_ok(), "{id}");
+        let fallback = pool_lease_task_id("non-hex");
+        assert!(crate::runtime_state::validate_task_id(&fallback).is_ok(), "{fallback}");
     }
 }
