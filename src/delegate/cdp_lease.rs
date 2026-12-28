@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,145 @@ use crate::runtime_state::{
 
 const MAX_LEASE_RECORD_BYTES: usize = 64 * 1024;
 const UI_DISPATCH_POLL_MS: u64 = 50;
+const LOCK_TICKET_STALE_SEC: u64 = 300;
+const LOCK_TELEMETRY_MAX_BYTES: u64 = 512 * 1024;
+static LOCK_TICKET_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DispatchPriority {
+    High = 0,
+    Low = 1,
+}
+
+impl DispatchPriority {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Low => "low",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueueTicket {
+    priority: u8,
+    ts_ms: u64,
+    pid: u32,
+    seq: u64,
+}
+
+fn parse_ticket_name(name: &str) -> Option<QueueTicket> {
+    let stem = name.strip_suffix(".ticket")?;
+    let mut parts = stem.split('-');
+    let priority = parts.next()?.parse::<u8>().ok()?;
+    let ts_ms = parts.next()?.parse::<u64>().ok()?;
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let seq = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(QueueTicket {
+        priority,
+        ts_ms,
+        pid,
+        seq,
+    })
+}
+
+struct TicketGuard {
+    path: PathBuf,
+    ticket: QueueTicket,
+}
+
+impl TicketGuard {
+    fn create(queue_dir: &Path, priority: DispatchPriority) -> io::Result<Self> {
+        let dir = make_directory(queue_dir)?;
+        let ts_ms = dispatch_clock_ms();
+        let pid = std::process::id();
+        let seq = LOCK_TICKET_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000;
+        let prio = priority as u8;
+        let name = format!("{prio}-{ts_ms:016}-{pid}-{seq:06}.ticket");
+        let path = dir.join(name);
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let _ = f.write_all(pid.to_string().as_bytes());
+        Ok(Self {
+            path,
+            ticket: QueueTicket {
+                priority: prio,
+                ts_ms,
+                pid,
+                seq,
+            },
+        })
+    }
+}
+
+impl Drop for TicketGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn has_earlier_live_ticket(queue_dir: &Path, me: &QueueTicket) -> bool {
+    let Ok(entries) = fs::read_dir(queue_dir) else {
+        return false;
+    };
+    let now_ms = dispatch_clock_ms();
+    let stale_ms = LOCK_TICKET_STALE_SEC.saturating_mul(1000);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(other) = parse_ticket_name(name) else {
+            continue;
+        };
+        if other.pid == me.pid && other.seq == me.seq && other.ts_ms == me.ts_ms {
+            continue;
+        }
+        let is_stale = now_ms.saturating_sub(other.ts_ms) > stale_ms;
+        let is_dead = other.pid != std::process::id() && !worker_may_be_alive(other.pid, None);
+        if is_stale || is_dead {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if (other.priority, other.ts_ms, other.pid, other.seq)
+            < (me.priority, me.ts_ms, me.pid, me.seq)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn append_lock_telemetry(
+    path: &Path,
+    cdp_port: u16,
+    priority: DispatchPriority,
+    wait_ms: u64,
+    hold_ms: u64,
+) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+        && meta.len() > LOCK_TELEMETRY_MAX_BYTES
+    {
+        let _ = OpenOptions::new().write(true).truncate(true).open(path);
+    }
+    let line = format!(
+        "{}\n",
+        serde_json::json!({
+            "ts_unix": unix_now(),
+            "cdp_port": cdp_port,
+            "pid": std::process::id(),
+            "priority": priority.as_str(),
+            "wait_ms": wait_ms,
+            "hold_ms": hold_ms,
+        })
+    );
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
 
 static IN_PROCESS_TARGETS: LazyLock<Mutex<HashSet<(PathBuf, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -273,7 +413,12 @@ fn dispatch_clock_ms() -> u64 {
 
 pub struct CdpUiDispatchGuard {
     lock_file: File,
-    _in_process_guard: tokio::sync::OwnedMutexGuard<()>,
+    _in_process_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    acquired_at: Instant,
+    wait_ms: u64,
+    priority: DispatchPriority,
+    cdp_port: u16,
+    telemetry_path: PathBuf,
 }
 
 impl CdpUiDispatchGuard {
@@ -294,13 +439,34 @@ impl CdpUiDispatchGuard {
     }
 
     pub async fn acquire(cdp_port: u16, timeout: Duration) -> io::Result<Self> {
+        Self::acquire_with_priority(cdp_port, timeout, DispatchPriority::High).await
+    }
+
+    pub async fn acquire_with_priority(
+        cdp_port: u16,
+        timeout: Duration,
+        priority: DispatchPriority,
+    ) -> io::Result<Self> {
         let dir = default_lease_dir(cdp_port);
-        Self::acquire_in_dir(&dir, cdp_port, timeout).await
+        Self::acquire_in_dir_with_priority(&dir, cdp_port, timeout, priority).await
     }
 
     pub async fn acquire_in_dir(dir: &Path, cdp_port: u16, timeout: Duration) -> io::Result<Self> {
+        Self::acquire_in_dir_with_priority(dir, cdp_port, timeout, DispatchPriority::High).await
+    }
+
+    pub async fn acquire_in_dir_with_priority(
+        dir: &Path,
+        cdp_port: u16,
+        timeout: Duration,
+        priority: DispatchPriority,
+    ) -> io::Result<Self> {
         let canonical_dir = make_directory(dir)?;
+        let wait_started = Instant::now();
         let deadline = tokio::time::Instant::now() + timeout;
+        let queue_dir = canonical_dir.join("lock-queue");
+        let _ticket = TicketGuard::create(&queue_dir, priority)?;
+        let telemetry_path = canonical_dir.join(format!("lock-hold-{cdp_port}.jsonl"));
 
         let mutex = {
             let mut map = IN_PROCESS_UI_LOCKS
@@ -310,16 +476,6 @@ impl CdpUiDispatchGuard {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
-
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let in_process_guard = tokio::time::timeout(remaining, mutex.lock_owned())
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out waiting for in-process CDP UI dispatch lock",
-                )
-            })?;
 
         let lock_path = canonical_dir.join(format!("ui-dispatch-{cdp_port}.lock"));
         if let Ok(meta) = fs::symlink_metadata(&lock_path)
@@ -338,11 +494,56 @@ impl CdpUiDispatchGuard {
             .open(&lock_path)?;
 
         loop {
+            if has_earlier_live_ticket(&queue_dir, &_ticket.ticket) {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for CDP UI dispatch priority queue",
+                    ));
+                }
+                let sleep_for = Duration::from_millis(UI_DISPATCH_POLL_MS)
+                    .min(deadline.saturating_duration_since(now));
+                tokio::time::sleep(sleep_for).await;
+                continue;
+            }
+            let Ok(in_process_guard) = mutex.clone().try_lock_owned() else {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for in-process CDP UI dispatch lock",
+                    ));
+                }
+                let sleep_for = Duration::from_millis(UI_DISPATCH_POLL_MS)
+                    .min(deadline.saturating_duration_since(now));
+                tokio::time::sleep(sleep_for).await;
+                continue;
+            };
+            if has_earlier_live_ticket(&queue_dir, &_ticket.ticket) {
+                drop(in_process_guard);
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for CDP UI dispatch priority queue",
+                    ));
+                }
+                let sleep_for = Duration::from_millis(UI_DISPATCH_POLL_MS)
+                    .min(deadline.saturating_duration_since(now));
+                tokio::time::sleep(sleep_for).await;
+                continue;
+            }
             match lock_file.try_lock() {
                 Ok(()) => {
                     let mut guard = Self {
                         lock_file,
-                        _in_process_guard: in_process_guard,
+                        _in_process_guard: Some(in_process_guard),
+                        acquired_at: Instant::now(),
+                        wait_ms: wait_started.elapsed().as_millis() as u64,
+                        priority,
+                        cdp_port,
+                        telemetry_path,
                     };
                     if guard.lock_file.metadata()?.len() != 0 {
                         let mut bytes = [0; 8];
@@ -359,9 +560,12 @@ impl CdpUiDispatchGuard {
                             })?;
                         }
                     }
+                    guard.acquired_at = Instant::now();
+                    guard.wait_ms = wait_started.elapsed().as_millis() as u64;
                     return Ok(guard);
                 }
                 Err(TryLockError::WouldBlock) => {
+                    drop(in_process_guard);
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
                         return Err(io::Error::new(
@@ -381,7 +585,16 @@ impl CdpUiDispatchGuard {
 
 impl Drop for CdpUiDispatchGuard {
     fn drop(&mut self) {
+        let hold_ms = self.acquired_at.elapsed().as_millis() as u64;
+        let _ = self._in_process_guard.take();
         let _ = self.lock_file.unlock();
+        append_lock_telemetry(
+            &self.telemetry_path,
+            self.cdp_port,
+            self.priority,
+            self.wait_ms,
+            hold_ms,
+        );
     }
 }
 
@@ -741,5 +954,81 @@ mod tests {
         write_json(&path, &expired).unwrap();
         assert!(check_circuit_breaker_in_dir(dir.path(), 9222).is_none());
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn high_priority_acquires_before_low_priority_and_logs_telemetry() {
+        let dir = tempdir().unwrap();
+        let holder = CdpUiDispatchGuard::acquire_in_dir_with_priority(
+            dir.path(),
+            9222,
+            Duration::from_secs(2),
+            DispatchPriority::High,
+        )
+        .await
+        .unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let dir_low = dir.path().to_path_buf();
+        let order_low = Arc::clone(&order);
+        let low_task = tokio::spawn(async move {
+            let _g = CdpUiDispatchGuard::acquire_in_dir_with_priority(
+                &dir_low,
+                9222,
+                Duration::from_secs(5),
+                DispatchPriority::Low,
+            )
+            .await
+            .unwrap();
+            order_low.lock().unwrap().push("low");
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let dir_high = dir.path().to_path_buf();
+        let order_high = Arc::clone(&order);
+        let high_task = tokio::spawn(async move {
+            let _g = CdpUiDispatchGuard::acquire_in_dir_with_priority(
+                &dir_high,
+                9222,
+                Duration::from_secs(5),
+                DispatchPriority::High,
+            )
+            .await
+            .unwrap();
+            order_high.lock().unwrap().push("high");
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        drop(holder);
+        low_task.await.unwrap();
+        high_task.await.unwrap();
+
+        assert_eq!(*order.lock().unwrap(), vec!["high", "low"]);
+        let telemetry = fs::read_to_string(dir.path().join("lock-hold-9222.jsonl")).unwrap();
+        let lines: Vec<serde_json::Value> = telemetry
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(lines.len() >= 3);
+        assert!(lines.iter().all(|v| v.get("wait_ms").is_some() && v.get("hold_ms").is_some()));
+    }
+
+    #[tokio::test]
+    async fn stale_ticket_with_dead_pid_is_reaped() {
+        let dir = tempdir().unwrap();
+        let queue_dir = make_directory(&dir.path().join("lock-queue")).unwrap();
+        let stale = queue_dir.join("0-0000000000000001-99999999-000001.ticket");
+        fs::write(&stale, b"99999999").unwrap();
+
+        let _guard = CdpUiDispatchGuard::acquire_in_dir_with_priority(
+            dir.path(),
+            9222,
+            Duration::from_secs(2),
+            DispatchPriority::Low,
+        )
+        .await
+        .unwrap();
+        assert!(!stale.exists());
     }
 }

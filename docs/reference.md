@@ -219,3 +219,25 @@ Managed report storage uses an admission threshold, not deletion of old recovery
 | OrchRuntime | SQLite-backed DAG scheduling for concurrent Codex and GemLatch tasks. [DicSeek/orch-runtime](https://github.com/DicSeek/orch-runtime) |
 | tracejit | Deterministic repository preflight, encrypted traces, and release compliance gates. [DicSeek/tracejit](https://github.com/DicSeek/tracejit) |
 | mergetx | Rust declaration-level three-way merges, Cargo validation, and atomic Git ref updates. [DicSeek/mergetx](https://github.com/DicSeek/mergetx) |
+
+## Concurrency Hardening, Layout Recovery & Stdio MCP Bridge
+
+### Environment Variables
+
+| Variable | Default | Range | Purpose |
+| --- | --- | --- | --- |
+| `GEMLATCH_SEND_CONFIRM_TIMEOUT_SEC` | `15` | `3..=60` | Send confirmation polling window after clicking Send. |
+| `GEMLATCH_SWARM_STAGGER_MS` | `8000` (concurrent) / `2000` (non-concurrent) | `>= 0` | Cross-process CDP UI lock cooldown after send (or after `rc=12`/`13`/`send_state_unknown`). |
+| `GEMLATCH_CIRCUIT_BREAKER_SEC` | `60` | `0..=600` | TTL for cross-process CDP circuit-breaker marker (`0` disables / bypasses). |
+| `GEMLATCH_MODEL_PICKER_WAIT_MS` | `5000` | `0..=15000` | Hydration wait for model picker after switching UI mode. |
+| `GEMLATCH_LAYOUT_RETRIES` | `1` | `0..=3` | Hard-reload retries on fresh tabs when `ModelUnverifiable` occurs (e.g. A/B layout without picker). |
+
+### Runtime Coordination Files (`<lease_dir>/<cdp_port>/`)
+
+- `lock-queue/` — priority FIFO ticket files (`{prio}-{ts_ms:016}-{pid}-{seq:06}.ticket`). Dead PIDs and tickets older than 300s are automatically reaped. Initial task dispatches use `High` priority; follow-up nudges use `Low`.
+- `lock-hold-<cdp_port>.jsonl` — append-only lock wait/hold telemetry (`ts_unix`, `cdp_port`, `pid`, `priority`, `wait_ms`, `hold_ms`), truncated once past 512 KiB.
+- `circuit-breaker-<cdp_port>.json` — short-lived breaker marker written on `rc=12`, `rc=13`, or `send_state_unknown` and checked before opening a new tab.
+
+### Non-Blocking Stdio MCP Bridge (`scripts/gemlatch_mcp_bridge.py`)
+
+For MCP hosts (Antigravity, Codex, Claude Code, Cursor) with strict ~3-minute tool-call timeouts, register `python3 /path/to/gemlatch/scripts/gemlatch_mcp_bridge.py` as a stdio MCP server (optional env: `GEMLATCH_BIN`, `GEMLATCH_BRIDGE_STATE_DIR`, `GEMLATCH_CDP_LEASE_DIR`). It exposes `dispatch`, `followup`, `status`, and `doctor` concurrently over one stdio connection: `dispatch`/`followup` wait up to `wait_seconds` (default `145s`) and smoothly return `status: "running"` with `pid`, `report_path`, and `log_path` without killing the child process. See `examples/brief-template.md` for writing pointer-first task briefs.

@@ -20,7 +20,9 @@ use crate::task_bus::{McpHeartbeat, ReportStatus, TaskStatus, TaskTemplate, resu
 use tokio_util::sync::CancellationToken;
 
 use super::attach::{AttachmentPolicy, WorkspaceInfoResponse, resolve_attachments};
-use super::cdp_lease::{CdpUiDispatchGuard, check_circuit_breaker, trip_circuit_breaker};
+use super::cdp_lease::{
+    CdpUiDispatchGuard, DispatchPriority, check_circuit_breaker, trip_circuit_breaker,
+};
 
 use super::monitor::{Observation, observe_page, observe_reply, observe_task};
 use super::report::{
@@ -70,6 +72,14 @@ fn resolve_ready_timeout() -> Duration {
     Duration::from_secs(parse_ready_timeout_secs(
         std::env::var("GEMLATCH_READY_TIMEOUT_SEC").ok().as_deref(),
     ))
+}
+
+fn resolve_layout_retries() -> usize {
+    std::env::var("GEMLATCH_LAYOUT_RETRIES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(0, 3)
 }
 
 struct DelegatePage<'a> {
@@ -1343,7 +1353,11 @@ impl DelegatePage<'_> {
             biased;
             _ = pause.cancelled() => None,
             _ = cancel.cancelled() => None,
-            guard = CdpUiDispatchGuard::acquire(self.opts.cdp_port, Duration::from_secs(30)) => guard.ok(),
+            guard = CdpUiDispatchGuard::acquire_with_priority(
+                self.opts.cdp_port,
+                Duration::from_secs(30),
+                DispatchPriority::Low,
+            ) => guard.ok(),
         }
     }
 
@@ -1486,34 +1500,66 @@ impl DelegatePage<'_> {
             tokio::time::sleep(Duration::from_millis(400)).await;
         };
         // Hard fail-closed gate for UI mode (e.g. "task") and Web model candidates.
-        if let Some(req_mode) = opts.ui_mode.as_deref() {
-            if opts.continue_chat && web_meta.ui_mode.is_none() {
-                let saved_mode = session.and_then(|s| s.ui_mode.as_deref());
-                if ui_mode_matches(saved_mode, req_mode) {
-                    web_meta.ui_mode = saved_mode.map(str::to_owned);
+        // On fresh tabs, Gemini Web A/B rollout can serve Layout B without a model picker;
+        // hard-reload up to GEMLATCH_LAYOUT_RETRIES times (default 1) on ModelUnverifiable.
+        let max_layout_retries = if opts.continue_chat {
+            0
+        } else {
+            resolve_layout_retries()
+        };
+        for layout_attempt in 0..=max_layout_retries {
+            if let Some(req_mode) = opts.ui_mode.as_deref() {
+                if opts.continue_chat && web_meta.ui_mode.is_none() {
+                    let saved_mode = session.and_then(|s| s.ui_mode.as_deref());
+                    if ui_mode_matches(saved_mode, req_mode) {
+                        web_meta.ui_mode = saved_mode.map(str::to_owned);
+                    } else {
+                        return Err(StartError::Delegate(DelegateError::new(
+                            DelegateErrorKind::GateMismatch,
+                            format!(
+                                "cannot verify required --ui-mode '{req_mode}' on --continue tab (saved session ui_mode: {saved_mode:?}); start a fresh tab with --new-chat"
+                            ),
+                        )));
+                    }
                 } else {
-                    return Err(StartError::Delegate(DelegateError::new(
-                        DelegateErrorKind::GateMismatch,
-                        format!(
-                            "cannot verify required --ui-mode '{req_mode}' on --continue tab (saved session ui_mode: {saved_mode:?}); start a fresh tab with --new-chat"
-                        ),
-                    )));
+                    web_meta.ui_mode = Some(
+                        ensure_ui_mode(cdp, selectors, req_mode)
+                            .await
+                            .map_err(StartError::from_dom)?,
+                    );
+                }
+            }
+
+            if !opts.web_model_candidates.is_empty() {
+                match ensure_web_model_candidates(cdp, selectors, &opts.web_model_candidates).await
+                {
+                    Ok(model) => {
+                        web_meta.web_model = Some(model);
+                        break;
+                    }
+                    Err(DomError::ModelUnverifiable { .. })
+                        if !opts.continue_chat && layout_attempt < max_layout_retries =>
+                    {
+                        let _ = cdp.reload(true).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let reload_deadline = Instant::now() + Duration::from_secs(15);
+                        while Instant::now() < reload_deadline {
+                            if let Ok(probe) = probe_unblocked_page(cdp, selectors).await
+                                && probe.input_ready
+                            {
+                                web_meta.ui_mode = probe.ui_mode;
+                                web_meta.web_model = probe.web_model;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(StartError::from_dom(err)),
                 }
             } else {
-                web_meta.ui_mode = Some(
-                    ensure_ui_mode(cdp, selectors, req_mode)
-                        .await
-                        .map_err(StartError::from_dom)?,
-                );
+                break;
             }
-        }
-
-        if !opts.web_model_candidates.is_empty() {
-            web_meta.web_model = Some(
-                ensure_web_model_candidates(cdp, selectors, &opts.web_model_candidates)
-                    .await
-                    .map_err(StartError::from_dom)?,
-            );
         }
 
         if opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty() {
