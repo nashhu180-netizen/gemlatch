@@ -11,6 +11,7 @@ without re-dispatching.
 
 from __future__ import annotations
 
+import concurrent.futures
 import itertools
 import json
 import os
@@ -33,6 +34,7 @@ DEFAULT_CDP_PORT = 9222
 _STDOUT_LOCK = threading.Lock()
 _SEQ_COUNTER = itertools.count(1)
 _SEQ_LOCK = threading.Lock()
+_TOOL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 _PROCS_LOCK = threading.Lock()
 _PROCS: dict[int, subprocess.Popen[bytes]] = {}
 
@@ -263,9 +265,31 @@ def _collect_finished(
     return payload
 
 
+def _cleanup_old_files(run_dir: Path, max_age_sec: int = 86400) -> int:
+    """Remove stale bridge report/log artifacts older than max_age_sec."""
+    cutoff = time.time() - max_age_sec
+    removed = 0
+    suffixes = (".report.json", ".stdout.log", ".stderr.log")
+    try:
+        entries = list(run_dir.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.endswith(suffixes):
+            continue
+        try:
+            if entry.is_file() and entry.stat().st_mtime < cutoff:
+                entry.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _run_delegate_tool(args: dict[str, Any], is_followup: bool) -> dict[str, Any]:
     stem = _next_run_stem()
     run_dir = _state_dir()
+    _cleanup_old_files(run_dir)
     report_path = run_dir / f"{stem}.report.json"
     stdout_log = run_dir / f"{stem}.stdout.log"
     stderr_log = run_dir / f"{stem}.stderr.log"
@@ -364,6 +388,21 @@ def _run_status_tool(args: dict[str, Any]) -> dict[str, Any]:
                     "pid": pid,
                     "pid_alive": True,
                     "report_path": str(report_path),
+                }
+            )
+            return result
+        # Guard against process-exit/file-write race: re-read report once after confirming dead.
+        time.sleep(0.05)
+        report = _read_json_safe(report_path)
+        if report is not None:
+            exit_code = report.get("exit_code")
+            st = "done" if exit_code in (0, None) and report.get("status") != "failed" else "failed"
+            result.update(
+                {
+                    "status": st,
+                    "report_path": str(report_path),
+                    "report": report,
+                    "pid_alive": False,
                 }
             )
             return result
@@ -588,8 +627,7 @@ def handle_request(req: dict[str, Any]) -> None:
         _emit({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFINITIONS}})
         return
     if method == "tools/call":
-        worker = threading.Thread(target=_handle_tool_call, args=(req_id, params), daemon=True)
-        worker.start()
+        _TOOL_EXECUTOR.submit(_handle_tool_call, req_id, params)
         return
     if req_id is not None:
         _emit(_error_response(req_id, -32601, f"method not found: {method}"))

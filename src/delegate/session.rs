@@ -14,7 +14,7 @@ use crate::local_http::{LocalHttpError, post_json};
 use crate::runtime_state::validate_task_id;
 use crate::task_bus::{McpHeartbeat, TaskRecord, TaskStatus};
 
-use super::cdp_lease::{CdpTargetLease, CdpUiDispatchGuard};
+use super::cdp_lease::{CdpTargetLease, CdpUiDispatchGuard, DispatchPriority};
 use super::{DelegateError, DelegateErrorKind, GEMINI_APP_URL};
 
 const SESSION_REL_PATH: &str = ".mcp-trash/delegate-session.json";
@@ -423,7 +423,12 @@ pub(super) async fn select_or_open_leased_tab(
     }
     // Reuse an already-hydrated idle fresh `/app` landing tab when available to avoid
     // cold-booting heavy Gemini landing pages and piling up orphan tabs.
-    for candidate in pages.iter().filter(|t| is_fresh_gemini_app_url(&t.url)) {
+    const MAX_LIVE_TAB_CHECKS: usize = 3;
+    for candidate in pages
+        .iter()
+        .filter(|t| is_fresh_gemini_app_url(&t.url))
+        .take(MAX_LIVE_TAB_CHECKS)
+    {
         let Some(ws_url) = candidate.web_socket_debugger_url.as_deref() else {
             continue;
         };
@@ -463,9 +468,13 @@ pub(super) async fn select_or_open_leased_tab(
         }
         drop(lease);
     }
-    let _ui_guard = CdpUiDispatchGuard::acquire(cdp_port, ui_lock_timeout)
-        .await
-        .map_err(|e| format!("failed to acquire CDP UI dispatch lock: {e}"))?;
+    let _ui_guard = CdpUiDispatchGuard::acquire_with_priority(
+        cdp_port,
+        ui_lock_timeout,
+        DispatchPriority::Low,
+    )
+    .await
+    .map_err(|e| format!("failed to acquire CDP UI dispatch lock: {e}"))?;
     for _ in 0..crate::task_bus::MAX_CONCURRENT_TASKS {
         let tab = open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(5))
             .await

@@ -526,6 +526,7 @@ impl CdpClient {
             timeout,
         )
         .await?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
         self.dispatch_mouse_event(
             json!({
                 "type": "mouseReleased",
@@ -598,6 +599,7 @@ impl CdpClient {
             timeout,
         )
         .await?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
         self.dispatch_mouse_event(
             json!({
                 "type": "mouseReleased",

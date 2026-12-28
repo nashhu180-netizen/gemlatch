@@ -1067,11 +1067,22 @@ pub(super) async fn execute_prepared(
                     handle_dispatch_error(&opts, &task_id, false).await;
                     return Err(paused_before_send());
                 }
-                res = CdpUiDispatchGuard::acquire(opts.cdp_port, ui_lock_timeout) => Some(res),
+                res = CdpUiDispatchGuard::acquire_with_priority(
+                    opts.cdp_port,
+                    ui_lock_timeout,
+                    DispatchPriority::Low,
+                ) => Some(res),
             }
         }
     } else {
-        Some(CdpUiDispatchGuard::acquire(opts.cdp_port, ui_lock_timeout).await)
+        Some(
+            CdpUiDispatchGuard::acquire_with_priority(
+                opts.cdp_port,
+                ui_lock_timeout,
+                DispatchPriority::Low,
+            )
+            .await,
+        )
     };
     let ui_lock_wait_ms = ui_lock_started.elapsed().as_millis() as u64;
     let ui_guard = match ui_guard_res {
@@ -1369,6 +1380,19 @@ pub(super) async fn execute_prepared(
         update_persisted_full_report(&mut report);
     }
 
+    if report.status == TaskStatus::Completed
+        && report.exit_code == 0
+        && !opts.continue_chat
+        && opts.tab_url.is_none()
+        && std::env::var("GEMLATCH_KEEP_TAB_ON_DONE").as_deref() != Ok("1")
+        && let Ok(targets) = list_targets(opts.cdp_port, Duration::from_secs(2)).await
+    {
+        let page_count = targets.iter().filter(|t| t.target_type == "page").count();
+        if page_count >= 2 {
+            let _ = close_tab(opts.cdp_port, &session_state.target_id, Duration::from_secs(2)).await;
+        }
+    }
+
     Ok(report)
 }
 
@@ -1394,7 +1418,7 @@ impl DelegatePage<'_> {
             guard = CdpUiDispatchGuard::acquire_with_priority(
                 self.opts.cdp_port,
                 Duration::from_secs(30),
-                DispatchPriority::Low,
+                DispatchPriority::High,
             ) => guard.ok(),
         }
     }

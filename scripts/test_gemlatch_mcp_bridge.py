@@ -247,6 +247,56 @@ class GemlatchMcpBridgeTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_cleanup_old_files_removes_only_stale_artifacts(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("gemlatch_mcp_bridge", BRIDGE_PATH)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            stale_report = run_dir / "old.report.json"
+            stale_log = run_dir / "old.stderr.log"
+            fresh_report = run_dir / "new.report.json"
+            other_file = run_dir / "keep.txt"
+            for p in (stale_report, stale_log, fresh_report, other_file):
+                p.write_text("x", encoding="utf-8")
+            old_ts = time.time() - 90000
+            os.utime(stale_report, (old_ts, old_ts))
+            os.utime(stale_log, (old_ts, old_ts))
+            os.utime(other_file, (old_ts, old_ts))
+
+            removed = mod._cleanup_old_files(run_dir, max_age_sec=86400)
+            self.assertEqual(removed, 2)
+            self.assertFalse(stale_report.exists())
+            self.assertFalse(stale_log.exists())
+            self.assertTrue(fresh_report.exists())
+            self.assertTrue(other_file.exists())
+
+    def test_status_double_read_race_guard_after_exit(self) -> None:
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("gemlatch_mcp_bridge", BRIDGE_PATH)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "race.report.json"
+            expected = {"task_id": "t_race", "status": "completed", "exit_code": 0}
+            with (
+                mock.patch.object(mod, "_read_json_safe", side_effect=[None, expected]),
+                mock.patch.object(mod, "_pid_alive", return_value=False),
+                mock.patch.object(mod, "_read_circuit_breaker", return_value=None),
+            ):
+                res = mod._run_status_tool({"report_path": str(report_path), "pid": 999999})
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["report"], expected)
+            self.assertFalse(res["pid_alive"])
+
 
 if __name__ == "__main__":
     unittest.main()

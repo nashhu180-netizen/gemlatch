@@ -771,13 +771,48 @@ pub(crate) async fn submit_prepared_prompt(
             "the conversation, editor text, or send readiness changed",
         ));
     }
-    // Only convincing new-turn evidence confirms acceptance. Never press Enter or click again.
+    // Only convincing new-turn evidence confirms acceptance. Never double-click send.
+    // If Gemini absorbed the button click without submitting (strict unchanged state after 4s),
+    // try a single guarded Enter keypress in the focused composer.
     let confirm_deadline =
         tokio::time::Instant::now() + Duration::from_secs(resolve_send_confirm_timeout_secs());
+    let click_sent_at = tokio::time::Instant::now();
+    let mut enter_fallback_sent = false;
     while tokio::time::Instant::now() < confirm_deadline {
         let after = probe_unblocked_page(cdp, selectors).await?;
         if send_observed(&before, &after, prepared) {
             return Ok(after.url);
+        }
+        if !enter_fallback_sent
+            && click_sent_at.elapsed() >= Duration::from_secs(4)
+            && !after.input_empty
+            && after.send_enabled
+            && !after.generating
+            && after.user_message_count == before.user_message_count
+            && after.url == before.url
+        {
+            enter_fallback_sent = true;
+            let _ = focus_input(cdp, selectors).await;
+            let enter_down = serde_json::json!({
+                "type": "rawKeyDown",
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            });
+            let enter_up = serde_json::json!({
+                "type": "keyUp",
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            });
+            let _ = cdp
+                .call("Input.dispatchKeyEvent", enter_down, Duration::from_secs(3))
+                .await;
+            let _ = cdp
+                .call("Input.dispatchKeyEvent", enter_up, Duration::from_secs(3))
+                .await;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
