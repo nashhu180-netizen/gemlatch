@@ -740,6 +740,14 @@ fn send_observed(before: &PageProbe, after: &PageProbe, prepared: &PreparedPromp
             || (after.input_empty && after.generating && !before.generating))
 }
 
+fn resolve_send_confirm_timeout_secs() -> u64 {
+    std::env::var("GEMLATCH_SEND_CONFIRM_TIMEOUT_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(15)
+        .clamp(3, 60)
+}
+
 pub(crate) async fn submit_prepared_prompt(
     cdp: &CdpClient,
     selectors: &DomSelectors,
@@ -761,7 +769,8 @@ pub(crate) async fn submit_prepared_prompt(
         ));
     }
     // Only convincing new-turn evidence confirms acceptance. Never press Enter or click again.
-    let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let confirm_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(resolve_send_confirm_timeout_secs());
     while tokio::time::Instant::now() < confirm_deadline {
         let after = probe_unblocked_page(cdp, selectors).await?;
         if send_observed(&before, &after, prepared) {

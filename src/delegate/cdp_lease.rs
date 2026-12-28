@@ -385,6 +385,85 @@ impl Drop for CdpUiDispatchGuard {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CircuitBreakerState {
+    pub cdp_port: u16,
+    pub exit_code: i32,
+    pub reason: String,
+    pub tripped_unix: u64,
+    pub expires_unix: u64,
+}
+
+fn circuit_breaker_path(dir: &Path, cdp_port: u16) -> PathBuf {
+    dir.join(format!("circuit-breaker-{cdp_port}.json"))
+}
+
+pub fn circuit_breaker_ttl_secs() -> u64 {
+    std::env::var("GEMLATCH_CIRCUIT_BREAKER_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(60)
+        .clamp(0, 600)
+}
+
+pub fn check_circuit_breaker(cdp_port: u16) -> Option<CircuitBreakerState> {
+    if circuit_breaker_ttl_secs() == 0 {
+        return None;
+    }
+    let dir = default_lease_dir(cdp_port);
+    check_circuit_breaker_in_dir(&dir, cdp_port)
+}
+
+pub fn check_circuit_breaker_in_dir(dir: &Path, cdp_port: u16) -> Option<CircuitBreakerState> {
+    let path = circuit_breaker_path(dir, cdp_port);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_LEASE_RECORD_BYTES as u64 {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let state: CircuitBreakerState = serde_json::from_str(&raw).ok()?;
+    if state.expires_unix > unix_now() {
+        Some(state)
+    } else {
+        let _ = fs::remove_file(&path);
+        None
+    }
+}
+
+pub fn trip_circuit_breaker(cdp_port: u16, exit_code: i32, reason: &str) {
+    let ttl_sec = circuit_breaker_ttl_secs();
+    if ttl_sec == 0 {
+        return;
+    }
+    let dir = default_lease_dir(cdp_port);
+    trip_circuit_breaker_in_dir(&dir, cdp_port, ttl_sec, exit_code, reason);
+}
+
+pub fn trip_circuit_breaker_in_dir(
+    dir: &Path,
+    cdp_port: u16,
+    ttl_sec: u64,
+    exit_code: i32,
+    reason: &str,
+) {
+    if ttl_sec == 0 {
+        return;
+    }
+    let Ok(canonical_dir) = make_directory(dir) else {
+        return;
+    };
+    let now = unix_now();
+    let trimmed: String = reason.chars().take(240).collect();
+    let state = CircuitBreakerState {
+        cdp_port,
+        exit_code,
+        reason: trimmed,
+        tripped_unix: now,
+        expires_unix: now.saturating_add(ttl_sec),
+    };
+    let _ = write_json(&circuit_breaker_path(&canonical_dir, cdp_port), &state);
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::{Child, Command, Stdio};
@@ -634,5 +713,33 @@ mod tests {
             resolve_lease_dir(9222, None, None, None, PathBuf::from("/tmp/fallback")),
             PathBuf::from("/tmp/fallback/gemlatch-cdp-leases/9222")
         );
+    }
+
+    #[test]
+    fn circuit_breaker_trips_expires_and_respects_zero_ttl() {
+        let dir = tempdir().unwrap();
+        assert!(check_circuit_breaker_in_dir(dir.path(), 9222).is_none());
+
+        trip_circuit_breaker_in_dir(dir.path(), 9222, 0, 12, "disabled");
+        assert!(!circuit_breaker_path(dir.path(), 9222).exists());
+        assert!(check_circuit_breaker_in_dir(dir.path(), 9222).is_none());
+
+        trip_circuit_breaker_in_dir(dir.path(), 9222, 60, 12, "send timeout");
+        let active = check_circuit_breaker_in_dir(dir.path(), 9222).expect("active marker");
+        assert_eq!(active.cdp_port, 9222);
+        assert_eq!(active.exit_code, 12);
+        assert_eq!(active.reason, "send timeout");
+
+        let expired = CircuitBreakerState {
+            cdp_port: 9222,
+            exit_code: 13,
+            reason: "stale".into(),
+            tripped_unix: 1,
+            expires_unix: unix_now().saturating_sub(1),
+        };
+        let path = circuit_breaker_path(dir.path(), 9222);
+        write_json(&path, &expired).unwrap();
+        assert!(check_circuit_breaker_in_dir(dir.path(), 9222).is_none());
+        assert!(!path.exists());
     }
 }

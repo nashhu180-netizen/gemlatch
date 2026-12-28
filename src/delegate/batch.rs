@@ -1906,7 +1906,7 @@ fn build_item_delegate_options(
         std::env::var("GEMLATCH_SWARM_STAGGER_MS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2000)
+            .unwrap_or(8000)
     } else {
         0
     };

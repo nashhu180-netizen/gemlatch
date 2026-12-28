@@ -14,12 +14,13 @@ use crate::gemini_dom::{
 };
 use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::redact::{Redactor, TextKind};
+use crate::runtime_state::unix_now;
 use crate::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use crate::task_bus::{McpHeartbeat, ReportStatus, TaskStatus, TaskTemplate, result_delimiters};
 use tokio_util::sync::CancellationToken;
 
 use super::attach::{AttachmentPolicy, WorkspaceInfoResponse, resolve_attachments};
-use super::cdp_lease::CdpUiDispatchGuard;
+use super::cdp_lease::{CdpUiDispatchGuard, check_circuit_breaker, trip_circuit_breaker};
 
 use super::monitor::{Observation, observe_page, observe_reply, observe_task};
 use super::report::{
@@ -997,6 +998,18 @@ pub(super) async fn execute_prepared(
         Duration::from_secs(30)
     };
     let dispatch_wait_started = Instant::now();
+    if let Some(state) = check_circuit_breaker(opts.cdp_port) {
+        let remaining = state.expires_unix.saturating_sub(unix_now());
+        handle_dispatch_error(&opts, &task_id, false).await;
+        return Err(DelegateError::new(
+            DelegateErrorKind::CdpUnavailable,
+            format!(
+                "CDP circuit breaker active ({remaining}s remaining) after exit_code={}: {}; set GEMLATCH_CIRCUIT_BREAKER_SEC=0 to bypass",
+                state.exit_code, state.reason
+            ),
+        )
+        .with_send_phase("not_sent"));
+    }
     let (target, skip_mention, opened_new_tab, _target_lease) = match select_or_open_leased_tab(
         opts.cdp_port,
         &targets,
@@ -1233,7 +1246,14 @@ pub(super) async fn execute_prepared(
             {
                 pause.cancel();
             }
-            drop(ui_guard);
+            if err.send_phase.as_deref() == Some("send_state_unknown")
+                || matches!(err.kind.exit_code(), 12 | 13)
+            {
+                trip_circuit_breaker(opts.cdp_port, err.kind.exit_code(), &err.message);
+                ui_guard.release_after_send(opts.launch_stagger_ms).await;
+            } else {
+                drop(ui_guard);
+            }
             if opened_new_tab
                 && !matches!(
                     err.send_phase.as_deref(),

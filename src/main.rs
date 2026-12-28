@@ -414,7 +414,7 @@ async fn main() {
             let launch_stagger_ms = std::env::var("GEMLATCH_SWARM_STAGGER_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(if args.concurrent { 3500 } else { 2000 });
+                .unwrap_or(if args.concurrent { 8000 } else { 2000 });
             let idle_timeout_sec = if args.idle_timeout_sec > 0 {
                 args.idle_timeout_sec
             } else {
