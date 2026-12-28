@@ -434,7 +434,7 @@ async fn spawn_mock_chrome(
                                     "page clicks after approval detection"
                                 );
                             }
-                            if expr.contains("btn.click()") {
+                            if expr.contains("sel.send_button") && expr.contains("btn.scrollIntoView(") {
                                 send_clicked = true;
                                 send_count += 1;
                                 if matches!(
@@ -3547,7 +3547,7 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
                             }
                             "Runtime.evaluate" => {
                                 let expr = req["params"]["expression"].as_str().unwrap_or("");
-                                if expr.contains("btn.click()") {
+                                if expr.contains("sel.send_button") && expr.contains("btn.scrollIntoView(") {
                                     send_clicked = true;
                                 }
                                 let val = if expr.contains("loginRedirect") {
@@ -3757,7 +3757,7 @@ async fn delegate_recovers_neon_connecting_to_gemlatch_stall_and_diagnoses_perma
                                     generating = false;
                                     stopped_once = true;
                                     json!({ "result": { "value": true } })
-                                } else if expr.contains("btn.click()") {
+                                } else if expr.contains("sel.send_button") && expr.contains("btn.scrollIntoView(") {
                                     let sent_text = std::mem::take(&mut draft);
                                     user_messages += 1;
                                     generating = true;

@@ -1040,18 +1040,24 @@ async fn click_send_button(
             for (const q of sel.send_button) {{
                 for (const btn of document.querySelectorAll(q)) {{
                     if (isVis(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
-                        btn.click();
-                        return true;
+                        btn.scrollIntoView({{ block: 'center', inline: 'center' }});
+                        const r = btn.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) {{
+                            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
+                        }}
                     }}
                 }}
             }}
             return false;
         }})()"#
     );
-    cdp.eval_json(&script)
-        .await?
-        .as_bool()
-        .ok_or_else(|| CdpError::Protocol("invalid send button response".into()).into())
+    let val = cdp.eval_json(&script).await?;
+    if let Some((x, y)) = extract_point(&val) {
+        let _ = cdp.bring_to_front().await;
+        cdp.mouse_click(x, y).await?;
+        return Ok(true);
+    }
+    Ok(val.as_bool().unwrap_or(false))
 }
 
 async fn input_is_empty(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {
