@@ -41,7 +41,7 @@ use super::session::{
 };
 use super::{
     DelegateError, DelegateErrorKind, DelegateOptions, EXIT_NEEDS_HUMAN, EXIT_REVIEW_REJECTED,
-    exit_reason_for_code,
+    GEMINI_APP_URL, exit_reason_for_code,
 };
 
 pub(super) fn extract_approval_tool(reply: &str) -> Option<String> {
@@ -90,6 +90,7 @@ struct DelegatePage<'a> {
     task_id: &'a str,
     current_url: String,
     allow_created_chat: bool,
+    draft_written: bool,
     web_meta: WebSessionMeta,
     workspace_root: Option<&'a Path>,
     validated_attachments: &'a [PathBuf],
@@ -1176,6 +1177,7 @@ pub(super) async fn execute_prepared(
         task_id: &task_id,
         current_url: target.url.clone(),
         allow_created_chat: false,
+        draft_written: false,
         web_meta: WebSessionMeta {
             base_head,
             model_source: opts.model_source.clone(),
@@ -1205,8 +1207,22 @@ pub(super) async fn execute_prepared(
             let before_send = page.web_meta.send_phase.is_none();
             if before_send {
                 page.web_meta.send_phase = Some("not_sent".into());
-                if opened_new_tab {
-                    let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
+                if should_close_unsent_tab(
+                    opened_new_tab,
+                    page.draft_written,
+                    opts.continue_chat,
+                    opts.tab_url.is_some(),
+                    &page.current_url,
+                    page.web_meta.send_phase.as_deref(),
+                    None,
+                ) {
+                    cleanup_unsent_tab(
+                        opts.cdp_port,
+                        &target.id,
+                        opened_new_tab,
+                        page.draft_written,
+                    )
+                    .await;
                 }
             } else if page.web_meta.send_phase.as_deref() == Some("sending") {
                 page.web_meta.send_phase = Some("send_state_unknown".into());
@@ -1313,13 +1329,22 @@ pub(super) async fn execute_prepared(
             } else {
                 drop(ui_guard);
             }
-            if opened_new_tab
-                && !matches!(
-                    err.send_phase.as_deref(),
-                    Some("send_state_unknown" | "not_sent")
+            if should_close_unsent_tab(
+                opened_new_tab,
+                page.draft_written,
+                opts.continue_chat,
+                opts.tab_url.is_some(),
+                &page.current_url,
+                err.send_phase.as_deref(),
+                Some(&err.message),
+            ) {
+                cleanup_unsent_tab(
+                    opts.cdp_port,
+                    &target.id,
+                    opened_new_tab,
+                    page.draft_written,
                 )
-            {
-                let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
+                .await;
             }
             handle_dispatch_error(&opts, &task_id, false).await;
             return Err(err);
@@ -1396,6 +1421,71 @@ pub(super) async fn execute_prepared(
     Ok(report)
 }
 
+fn should_close_unsent_tab(
+    opened_new_tab: bool,
+    draft_written: bool,
+    continue_chat: bool,
+    has_tab_url: bool,
+    current_url: &str,
+    send_phase: Option<&str>,
+    err_message: Option<&str>,
+) -> bool {
+    if continue_chat || has_tab_url {
+        return false;
+    }
+    if send_phase == Some("send_state_unknown") {
+        return false;
+    }
+    if is_specific_gemini_chat_url(current_url) {
+        return false;
+    }
+    if draft_written {
+        return true;
+    }
+    if opened_new_tab {
+        if err_message.is_some_and(|m| m.contains("an unsent draft is present")) {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+async fn cleanup_unsent_tab(
+    cdp_port: u16,
+    target_id: &str,
+    opened_new_tab: bool,
+    draft_written: bool,
+) {
+    if opened_new_tab {
+        let _ = close_tab(cdp_port, target_id, Duration::from_secs(2)).await;
+        return;
+    }
+    if !draft_written {
+        return;
+    }
+    let page_count = list_targets(cdp_port, Duration::from_secs(2))
+        .await
+        .ok()
+        .map(|targets| targets.iter().filter(|t| t.target_type == "page").count());
+    match page_count {
+        Some(n) if n >= 2 => {
+            let _ = close_tab(cdp_port, target_id, Duration::from_secs(2)).await;
+        }
+        Some(_) => {
+            if crate::cdp::open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(2))
+                .await
+                .is_ok()
+            {
+                let _ = close_tab(cdp_port, target_id, Duration::from_secs(2)).await;
+            }
+        }
+        None => {
+            let _ = close_tab(cdp_port, target_id, Duration::from_secs(2)).await;
+        }
+    }
+}
+
 fn finalize_early_report(
     mut report: DelegateReport,
     started: Instant,
@@ -1435,6 +1525,7 @@ impl DelegatePage<'_> {
             task_id,
             current_url,
             allow_created_chat,
+            draft_written,
             web_meta,
             validated_attachments,
             ..
@@ -1702,6 +1793,7 @@ impl DelegatePage<'_> {
         }
 
         if !validated_attachments.is_empty() {
+            *draft_written = true;
             attach_files_bound(
                 cdp,
                 selectors,
@@ -1749,6 +1841,7 @@ impl DelegatePage<'_> {
         {
             return Err(StartError::Delegate(paused_before_send()));
         }
+        *draft_written = true;
         let prepared = prepare_prompt(
             cdp,
             selectors,
@@ -3121,8 +3214,8 @@ async fn finish_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::{
-        AcceptanceDeadline, Duration, HumanBlock, Instant, McpHeartbeat, PageProbe, ReplyStability,
-        desktop_notify_disabled,
+        AcceptanceDeadline, Duration, GEMINI_APP_URL, HumanBlock, Instant, McpHeartbeat, PageProbe,
+        ReplyStability, desktop_notify_disabled, should_close_unsent_tab,
     };
 
     #[test]
@@ -3440,5 +3533,89 @@ mod tests {
             tracker.observe(&probe, Some(&hb), t0 + Duration::from_secs(461)),
             Some(61)
         );
+    }
+
+    #[test]
+    fn should_close_unsent_tab_covers_draft_and_safety_cases() {
+        let fresh = GEMINI_APP_URL;
+        let conv = "https://gemini.google.com/app/abc123def";
+        // Draft written on reused /app tab with not_sent -> close.
+        assert!(should_close_unsent_tab(
+            false,
+            true,
+            false,
+            false,
+            fresh,
+            Some("not_sent"),
+            Some("send blocked"),
+        ));
+        // Newly opened tab failed before typing (e.g. rc=12 timeout / rc=13 gate mismatch) -> close.
+        assert!(should_close_unsent_tab(
+            true,
+            false,
+            false,
+            false,
+            fresh,
+            Some("not_sent"),
+            Some("did not become ready"),
+        ));
+        // Foreign unsent draft detected before we wrote anything -> never close.
+        assert!(!should_close_unsent_tab(
+            true,
+            false,
+            false,
+            false,
+            fresh,
+            Some("not_sent"),
+            Some("an unsent draft is present; it was left untouched"),
+        ));
+        // send_state_unknown -> never close.
+        assert!(!should_close_unsent_tab(
+            true,
+            true,
+            false,
+            false,
+            fresh,
+            Some("send_state_unknown"),
+            Some("timeout"),
+        ));
+        // continue_chat, explicit tab_url, or specific conversation URL -> never close.
+        assert!(!should_close_unsent_tab(
+            true,
+            true,
+            true,
+            false,
+            fresh,
+            Some("not_sent"),
+            None,
+        ));
+        assert!(!should_close_unsent_tab(
+            true,
+            true,
+            false,
+            true,
+            fresh,
+            Some("not_sent"),
+            None,
+        ));
+        assert!(!should_close_unsent_tab(
+            true,
+            true,
+            false,
+            false,
+            conv,
+            Some("not_sent"),
+            None,
+        ));
+        // Clean reused pool tab with no draft written -> keep warm in pool.
+        assert!(!should_close_unsent_tab(
+            false,
+            false,
+            false,
+            false,
+            fresh,
+            Some("not_sent"),
+            Some("pre-send verification failed"),
+        ));
     }
 }

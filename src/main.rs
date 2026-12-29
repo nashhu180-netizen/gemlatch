@@ -587,8 +587,9 @@ async fn main() {
                 PoolAction::Prune {
                     cdp_port,
                     keep,
+                    include_drafts,
                     selectors,
-                } => run_pool_prune(cdp_port, keep, selectors.as_deref()).await,
+                } => run_pool_prune(cdp_port, keep, include_drafts, selectors.as_deref()).await,
             };
             std::process::exit(code);
         }

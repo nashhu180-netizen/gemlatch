@@ -590,6 +590,7 @@ pub async fn run_pool_prepare(opts: PoolPrepareOptions) -> i32 {
 pub async fn run_pool_prune(
     cdp_port: u16,
     keep: usize,
+    include_drafts: bool,
     selectors_path: Option<&Path>,
 ) -> i32 {
     let selectors = load_selectors(selectors_path);
@@ -604,7 +605,7 @@ pub async fn run_pool_prune(
     };
     let candidates: Vec<(String, PoolTabKind, bool)> = tabs
         .iter()
-        .map(|t| (t.id.clone(), t.kind, t.input_empty == Some(true)))
+        .map(|t| (t.id.clone(), t.kind, include_drafts || t.input_empty == Some(true)))
         .collect();
     let to_prune = select_prune_targets(&candidates, keep, total_page_tabs);
     let mut closed = Vec::new();
@@ -617,6 +618,7 @@ pub async fn run_pool_prune(
         "ok": true,
         "cdp_port": cdp_port,
         "keep": keep,
+        "include_drafts": include_drafts,
         "closed_count": closed.len(),
         "closed_ids": closed,
         "remaining_page_tabs": total_page_tabs.saturating_sub(closed.len()),
@@ -686,9 +688,20 @@ mod tests {
             select_prune_targets(&tabs, 2, 7),
             vec!["cold_empty".to_owned(), "warm3".to_owned()]
         );
-        // Never close the last remaining page tab.
-        let single = vec![("only".into(), PoolTabKind::WarmIdle, true)];
+        // When include_drafts=true, unleased draft tabs are pruned while busy/conv remain protected.
+        let with_drafts: Vec<_> = tabs
+            .iter()
+            .map(|(id, kind, empty)| (id.clone(), *kind, *empty || *kind == PoolTabKind::ColdOrDraftIdle))
+            .collect();
+        assert_eq!(
+            select_prune_targets(&with_drafts, 2, 7),
+            vec!["draft".to_owned(), "cold_empty".to_owned(), "warm3".to_owned()]
+        );
+        // Never close the last remaining page tab, even with include_drafts=true.
+        let single = vec![("only".into(), PoolTabKind::ColdOrDraftIdle, true)];
         assert!(select_prune_targets(&single, 0, 1).is_empty());
+        let single_warm = vec![("only".into(), PoolTabKind::WarmIdle, true)];
+        assert!(select_prune_targets(&single_warm, 0, 1).is_empty());
     }
 
     #[test]

@@ -530,6 +530,9 @@ pub(super) enum PoolAction {
         cdp_port: u16,
         #[arg(long, default_value_t = gemlatch::delegate::pool::DEFAULT_POOL_TARGET)]
         keep: usize,
+        /// Also close unleased fresh `/app` tabs that contain unsent drafts.
+        #[arg(long)]
+        include_drafts: bool,
         #[arg(long)]
         selectors: Option<PathBuf>,
     },
