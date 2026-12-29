@@ -26,6 +26,12 @@ pub enum Violation {
     NotAllowed { allowed: Vec<String> },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightConflict {
+    pub requested: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Allow,
@@ -127,6 +133,127 @@ impl WriteFence {
         } else {
             Err(Violation::NotAllowed { allowed })
         }
+    }
+
+    /// Pre-dispatch check of requested task-level `allowed_write_globs` against
+    /// this static repository fence. Literal paths must pass `check_layers`
+    /// verbatim; glob patterns are rejected when they sit definitely inside a
+    /// `dir/**` forbidden pattern or cannot overlap any static allow entry.
+    pub fn check_requested_globs(
+        &self,
+        requested_allowed: &[String],
+    ) -> Result<(), Vec<PreflightConflict>> {
+        if self.is_empty() || requested_allowed.is_empty() {
+            return Ok(());
+        }
+        let static_allowed: Vec<&Pattern> = self
+            .patterns
+            .iter()
+            .filter(|pattern| pattern.kind == Kind::Allow)
+            .collect();
+        let static_forbidden: Vec<&Pattern> = self
+            .patterns
+            .iter()
+            .filter(|pattern| pattern.kind == Kind::Forbid)
+            .collect();
+        let allowed_raw = self.allowed_patterns();
+        let mut conflicts = Vec::new();
+        for raw in requested_allowed {
+            let norm = normalize_relative(std::path::Path::new(raw));
+            if !has_glob_meta(&norm) {
+                if let Err(violation) = WriteFence::check_layers(&norm, &[self]) {
+                    conflicts.push(PreflightConflict {
+                        requested: raw.clone(),
+                        reason: violation.to_string(),
+                    });
+                }
+                continue;
+            }
+            let req_dir_prefix = literal_dir_prefix(&norm);
+            let mut forbidden_match = None;
+            for forbid in &static_forbidden {
+                if let Some(dir) = forbid.raw.strip_suffix("/**") {
+                    let dir_prefix = format!(
+                        "{}/",
+                        normalize_relative(std::path::Path::new(dir)).trim_end_matches('/')
+                    );
+                    if prefix_eq_or_within(req_dir_prefix, &dir_prefix) {
+                        forbidden_match = Some(forbid.raw.as_str());
+                        break;
+                    }
+                }
+            }
+            if let Some(pattern) = forbidden_match {
+                conflicts.push(PreflightConflict {
+                    requested: raw.clone(),
+                    reason: format!("glob is forbidden by the write fence pattern {pattern:?}"),
+                });
+                continue;
+            }
+            if !static_allowed.is_empty() {
+                let req_matcher = match GlobBuilder::new(&norm)
+                    .literal_separator(true)
+                    .case_insensitive(cfg!(any(windows, target_os = "macos")))
+                    .backslash_escape(true)
+                    .build()
+                {
+                    Ok(glob) => glob.compile_matcher(),
+                    Err(err) => {
+                        conflicts.push(PreflightConflict {
+                            requested: raw.clone(),
+                            reason: format!("invalid glob pattern: {err}"),
+                        });
+                        continue;
+                    }
+                };
+                let overlaps = static_allowed.iter().any(|s| {
+                    if s.matcher.is_match(&norm) || req_matcher.is_match(&s.raw) {
+                        return true;
+                    }
+                    if has_glob_meta(&s.raw) {
+                        let static_dir = literal_dir_prefix(&s.raw);
+                        return prefix_eq_or_within(req_dir_prefix, static_dir)
+                            || prefix_eq_or_within(static_dir, req_dir_prefix);
+                    }
+                    false
+                });
+                if !overlaps {
+                    conflicts.push(PreflightConflict {
+                        requested: raw.clone(),
+                        reason: format!(
+                            "glob does not intersect static allowed_write_globs: [{}]",
+                            allowed_raw.join(", ")
+                        ),
+                    });
+                }
+            }
+        }
+        if conflicts.is_empty() {
+            Ok(())
+        } else {
+            Err(conflicts)
+        }
+    }
+}
+
+fn has_glob_meta(pattern: &str) -> bool {
+    pattern
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}'))
+}
+
+fn literal_dir_prefix(pattern: &str) -> &str {
+    let before_meta = pattern
+        .find(['*', '?', '[', ']', '{', '}'])
+        .map_or(pattern, |idx| &pattern[..idx]);
+    before_meta.rfind('/').map_or("", |idx| &before_meta[..=idx])
+}
+
+fn prefix_eq_or_within(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.to_ascii_lowercase().starts_with(&b.to_ascii_lowercase())
+    } else {
+        a.starts_with(b)
     }
 }
 
@@ -233,5 +360,74 @@ mod tests {
             normalize_relative(std::path::Path::new(".\\src\\a.rs")),
             "src/a.rs"
         );
+    }
+
+    #[test]
+    fn preflight_checks_literal_paths_against_allow_and_forbid() {
+        let legacy_vip = fence(
+            &["backend/app/bot_prereqs.py", "backend/tests/test_vip337.py"],
+            &["prototype/**", ".env*"],
+        );
+        assert!(
+            legacy_vip
+                .check_requested_globs(&["backend/app/bot_prereqs.py".into()])
+                .is_ok()
+        );
+        let err = legacy_vip
+            .check_requested_globs(&[
+                "backend/app/bot_front_core.py".into(),
+                "prototype/index.html".into(),
+                "backend/app/bot_prereqs.py".into(),
+            ])
+            .unwrap_err();
+        assert_eq!(err.len(), 2);
+        assert_eq!(err[0].requested, "backend/app/bot_front_core.py");
+        assert!(err[0].reason.contains("outside the allowed write scope"));
+        assert_eq!(err[1].requested, "prototype/index.html");
+        assert!(err[1].reason.contains("forbidden"));
+    }
+
+    #[test]
+    fn preflight_checks_glob_overlap_and_forbidden_dir_prefixes() {
+        let dir_fence = fence(&["backend/app/**", "docs/hl/**"], &["prototype/**"]);
+        // Glob inside static directory glob -> Ok.
+        assert!(
+            dir_fence
+                .check_requested_globs(&["backend/app/bot_*.py".into()])
+                .is_ok()
+        );
+        // Glob disjoint from static directory glob -> Err.
+        assert!(
+            dir_fence
+                .check_requested_globs(&["frontend/src/*.ts".into()])
+                .is_err()
+        );
+        // Glob under forbidden /** prefix -> Err.
+        let err = dir_fence
+            .check_requested_globs(&["prototype/*.html".into()])
+            .unwrap_err();
+        assert_eq!(err.len(), 1);
+        assert!(err[0].reason.contains("forbidden"));
+
+        // Literal-only static allowlist vs glob.
+        let lit_fence = fence(&["backend/app/old.py"], &[]);
+        assert!(
+            lit_fence
+                .check_requested_globs(&["backend/app/bot_*.py".into()])
+                .is_err()
+        );
+        assert!(
+            lit_fence
+                .check_requested_globs(&["backend/app/*.py".into()])
+                .is_ok()
+        );
+
+        // Ambiguous glob-vs-glob in the same directory -> Ok (no false positive).
+        let glob_fence = fence(&["src/a*.rs"], &[]);
+        assert!(glob_fence.check_requested_globs(&["src/*b.rs".into()]).is_ok());
+
+        // Empty static fence -> always Ok.
+        let empty = WriteFence::default();
+        assert!(empty.check_requested_globs(&["anything/**".into()]).is_ok());
     }
 }

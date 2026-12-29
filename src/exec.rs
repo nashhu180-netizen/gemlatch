@@ -301,6 +301,15 @@ impl AllowlistExecutor {
         })
     }
 
+    /// Reads only the static `safe_patch` write fence from an allowlist file.
+    pub fn load_write_fence(config_path: impl AsRef<Path>) -> Result<WriteFence, ExecError> {
+        let source = fs::read_to_string(&config_path)?;
+        let config: AllowlistConfig =
+            toml::from_str(&source).map_err(|error| ExecError::InvalidConfig(error.to_string()))?;
+        WriteFence::new(config.allowed_write_globs, config.forbidden_paths)
+            .map_err(|error| ExecError::InvalidConfig(error.to_string()))
+    }
+
     pub fn max_response_bytes(&self) -> usize {
         self.max_response_bytes
     }

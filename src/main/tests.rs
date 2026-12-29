@@ -1344,3 +1344,92 @@ async fn multi_repo_registry_isolates_concurrent_tasks_and_allowlists() {
     .unwrap();
     assert!(run(bad_cli).await.is_err());
 }
+
+#[tokio::test]
+async fn submit_task_preflights_allowed_write_globs() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_root = dir.path().join("repo");
+    fs::create_dir_all(&repo_root).unwrap();
+    init_temp_git_repo(&repo_root);
+
+    let repo_allow = dir.path().join("repo-allowlist.toml");
+    fs::write(
+        &repo_allow,
+        "max_timeout_ms = 5000\nallowed_write_globs = [\"backend/app/**\", \"backend/tests/**\"]\nforbidden_paths = [\"prototype/**\", \".env*\"]\n\n[presets.check]\nread_only = true\nprogram = \"echo\"\nfixed_args = [\"ok\"]\n",
+    )
+    .unwrap();
+    let repos_toml = dir.path().join("repos.toml");
+    fs::write(
+        &repos_toml,
+        format!(
+            "[repos.vip]\nroot = \"{}\"\nallowlist = \"{}\"\n",
+            repo_root.display(),
+            repo_allow.display(),
+        ),
+    )
+    .unwrap();
+    let registered_repos = load_repos_config(&repos_toml, &repo_allow).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let key = load_key(&key_file, false).unwrap();
+    let key_str = key.as_str().to_owned();
+    let protected = vec![repo_allow.clone(), key_file.clone(), repos_toml.clone()];
+    let runtime = Arc::new(gemlatch::runtime_state::RuntimeState::open(dir.path(), 3100).unwrap());
+    let tools = AgentTools::new_with_options(&repo_root, &repo_allow, false, protected.clone())
+        .unwrap()
+        .with_delegate(true)
+        .unwrap()
+        .with_global_task_store(runtime.tasks_path())
+        .unwrap()
+        .with_redaction_secrets(false, &[&key_str])
+        .unwrap();
+    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let task_tools = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+    let manager = Arc::new(WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
+        current: shared,
+        task_tools,
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: repo_allow,
+        registered_repos,
+        key_file_path: key_file,
+        lead_key_file_path: dir.path().join("lead.key"),
+        allow_shell_exec: false,
+        enable_delegate: true,
+        enable_web_lead: false,
+        max_global_workers: 4,
+        allow_read_image: false,
+        unrestricted_fs: false,
+        protected_paths: protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
+        no_redact: false,
+        redaction_keys: vec![key_str],
+        runtime: Some(runtime.clone()),
+    });
+
+    // Disjoint / forbidden requested paths fail fast with 400 and no lease/worktree.
+    let bad_req: gemlatch::task_bus::SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+        "prompt": "edit forbidden",
+        "repo": "vip",
+        "allow_concurrent": true,
+        "managed": { "isolate": true, "export_patch_only": true },
+        "allowed_write_globs": ["frontend/src/App.vue", "prototype/mock.html"]
+    }))
+    .unwrap();
+    let (status, axum::Json(err_body)) = manager.submit_task(bad_req).await.unwrap_err();
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(err_body["error"], "write_fence_preflight_failed");
+    assert!(runtime.all_leases().unwrap().is_empty());
+
+    // Valid paths inside static directory globs pass preflight and submit cleanly.
+    let ok_req: gemlatch::task_bus::SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+        "prompt": "edit allowed",
+        "repo": "vip",
+        "allow_concurrent": true,
+        "managed": { "isolate": true, "export_patch_only": true },
+        "allowed_write_globs": ["backend/app/bot_front_core.py", "backend/tests/test_vip339*.py"]
+    }))
+    .unwrap();
+    let ok_json = manager.submit_task(ok_req).await.unwrap();
+    assert!(ok_json["task_id"].as_str().is_some());
+}

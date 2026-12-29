@@ -362,6 +362,42 @@ impl WorkspaceManager {
         let is_read_only = req.template.is_some_and(TaskTemplate::is_read_only);
         let (effective_root, effective_allowlist) =
             self.resolve_task_workspace(&req, is_read_only, current.root())?;
+        if !is_read_only && !req.allowed_write_globs.is_empty() {
+            let cross_workspace =
+                effective_root != current.root() || effective_allowlist != self.allowlist_path;
+            let will_reload_allowlist = req.allow_concurrent
+                || cross_workspace
+                || req.managed.as_ref().is_some_and(|m| m.isolate);
+            let static_fence = if will_reload_allowlist {
+                AllowlistExecutor::load_write_fence(&effective_allowlist).map_err(|err| {
+                    error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_allowlist",
+                        format!(
+                            "failed to load allowlist {}: {err}",
+                            effective_allowlist.display()
+                        ),
+                    )
+                })?
+            } else {
+                current.write_fence().clone()
+            };
+            if let Err(conflicts) = static_fence.check_requested_globs(&req.allowed_write_globs) {
+                let details = conflicts
+                    .iter()
+                    .map(|c| format!("'{}' ({})", c.requested, c.reason))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    "write_fence_preflight_failed",
+                    format!(
+                        "write-fence preflight failed against allowlist {}: {details}",
+                        effective_allowlist.display()
+                    ),
+                ));
+            }
+        }
         if req.workspace_root.is_some()
             && let Some(batch) = &batch_checkpoint
         {
