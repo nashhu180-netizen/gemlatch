@@ -61,7 +61,7 @@ pub(super) fn extract_approval_tool(reply: &str) -> Option<String> {
     Some(cleaned)
 }
 
-const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
+const DEFAULT_READY_TIMEOUT_SEC: u64 = 90;
 
 pub(super) fn parse_ready_timeout_secs(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -1522,7 +1522,7 @@ impl DelegatePage<'_> {
                         break baseline;
                     }
                     let first_seen = *complete_without_gates_since.get_or_insert_with(Instant::now);
-                    if first_seen.elapsed() >= Duration::from_secs(5) {
+                    if first_seen.elapsed() >= Duration::from_secs(60) {
                         let baseline = ReplyBaseline::from(&probe);
                         web_meta.ui_mode = probe.ui_mode;
                         web_meta.web_model = probe.web_model;
@@ -1545,7 +1545,7 @@ impl DelegatePage<'_> {
                     if has_gates && !gates_mounted {
                         let first_seen =
                             *input_ready_without_gates_since.get_or_insert_with(Instant::now);
-                        if first_seen.elapsed() >= Duration::from_secs(12) {
+                        if first_seen.elapsed() >= Duration::from_secs(60) {
                             let baseline = ReplyBaseline::from(&probe);
                             web_meta.ui_mode = probe.ui_mode;
                             web_meta.web_model = probe.web_model;
@@ -1630,7 +1630,7 @@ impl DelegatePage<'_> {
             if should_reload {
                 let _ = cdp.reload(true).await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                let reload_deadline = Instant::now() + Duration::from_secs(15);
+                let reload_deadline = Instant::now() + Duration::from_secs(75);
                 let mut input_ready_since: Option<Instant> = None;
                 while Instant::now() < reload_deadline {
                     if let Ok(probe) = probe_unblocked_page(cdp, selectors).await
@@ -1640,7 +1640,7 @@ impl DelegatePage<'_> {
                         let waited = input_ready_since
                             .get_or_insert_with(Instant::now)
                             .elapsed();
-                        if gates_ready || waited >= Duration::from_secs(3) {
+                        if gates_ready || waited >= Duration::from_secs(60) {
                             web_meta.ui_mode = probe.ui_mode;
                             web_meta.web_model = probe.web_model;
                             break;

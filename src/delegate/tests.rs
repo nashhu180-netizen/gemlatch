@@ -469,9 +469,9 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
 #[test]
 fn parses_and_clamps_ready_timeout_secs() {
     use super::watchdog::parse_ready_timeout_secs;
-    assert_eq!(parse_ready_timeout_secs(None), 60);
-    assert_eq!(parse_ready_timeout_secs(Some("")), 60);
-    assert_eq!(parse_ready_timeout_secs(Some("invalid")), 60);
+    assert_eq!(parse_ready_timeout_secs(None), 90);
+    assert_eq!(parse_ready_timeout_secs(Some("")), 90);
+    assert_eq!(parse_ready_timeout_secs(Some("invalid")), 90);
     assert_eq!(parse_ready_timeout_secs(Some("0")), 1);
     assert_eq!(parse_ready_timeout_secs(Some("45")), 45);
     assert_eq!(parse_ready_timeout_secs(Some("999")), 300);

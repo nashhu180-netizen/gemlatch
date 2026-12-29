@@ -1659,8 +1659,8 @@ fn resolve_model_picker_wait_ms() -> u64 {
     std::env::var("GEMLATCH_MODEL_PICKER_WAIT_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(5000)
-        .clamp(0, 15_000)
+        .unwrap_or(15_000)
+        .clamp(0, 60_000)
 }
 
 pub async fn ensure_web_model_candidates(

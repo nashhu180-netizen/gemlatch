@@ -323,9 +323,9 @@ pub(super) struct DelegateArgs {
     /// Cancel any currently active task before submitting this one.
     #[arg(long)]
     pub(super) force: bool,
-    /// Overall delegation timeout in seconds.
-    #[arg(long, default_value_t = 600)]
-    pub(super) timeout_sec: u64,
+    /// Overall delegation timeout in seconds (defaults to 1800 when --web-model targets Carbon, otherwise 600).
+    #[arg(long)]
+    pub(super) timeout_sec: Option<u64>,
     /// Optional early-stop idle timeout in seconds (0 disables; falls back to GEMLATCH_IDLE_TIMEOUT_SEC).
     #[arg(long, default_value_t = 0)]
     pub(super) idle_timeout_sec: u64,

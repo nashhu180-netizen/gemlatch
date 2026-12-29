@@ -383,6 +383,15 @@ async fn main() {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
             let web_model_candidates = parse_web_model_candidates(&args.web_models);
+            let default_timeout_sec = if web_model_candidates
+                .iter()
+                .any(|m| m.to_ascii_lowercase().contains("carbon"))
+            {
+                1800
+            } else {
+                600
+            };
+            let timeout_sec = args.timeout_sec.unwrap_or(default_timeout_sec);
             let ui_mode = if args.task_reasoning.is_some() {
                 Some("task".to_owned())
             } else {
@@ -401,8 +410,7 @@ async fn main() {
                     base_ref: args.base_ref,
                     export_patch_only: args.export_patch_only,
                     share_cargo_target: args.share_cargo_target,
-                    timeout_sec: args
-                        .timeout_sec
+                    timeout_sec: timeout_sec
                         .saturating_add(if args.cross_review {
                             args.review_timeout_sec
                         } else {
@@ -448,7 +456,7 @@ async fn main() {
                 continue_chat: args.continue_chat || args.tab_url.is_some(),
                 tab_url: args.tab_url,
                 force: args.force,
-                timeout_sec: args.timeout_sec,
+                timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,
                 nudge_once: !args.no_nudge,
                 allow_text_sentinel: args.allow_text_sentinel,
