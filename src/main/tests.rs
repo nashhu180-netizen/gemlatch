@@ -1433,3 +1433,188 @@ async fn submit_task_preflights_allowed_write_globs() {
     let ok_json = manager.submit_task(ok_req).await.unwrap();
     assert!(ok_json["task_id"].as_str().is_some());
 }
+
+#[tokio::test]
+async fn health_active_leases_expose_registered_repo_name_without_paths() {
+    use gemlatch::runtime_state::{Isolation, Lease, RuntimeState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_root = dir.path().join("alpha");
+    let beta_root = dir.path().join("beta");
+    let other_root = dir.path().join("unregistered-repo");
+    fs::create_dir_all(&alpha_root).unwrap();
+    fs::create_dir_all(&beta_root).unwrap();
+    fs::create_dir_all(&other_root).unwrap();
+    let alpha_canon = fs::canonicalize(&alpha_root).unwrap();
+    let beta_canon = fs::canonicalize(&beta_root).unwrap();
+    let other_canon = fs::canonicalize(&other_root).unwrap();
+
+    let default_allow = dir.path().join("default-allowlist.toml");
+    fs::write(
+        &default_allow,
+        "max_timeout_ms = 5000\n\n[presets.check]\nread_only = true\nprogram = \"echo\"\nfixed_args = [\"ok\"]\n",
+    )
+    .unwrap();
+    let repos_toml = dir.path().join("repos.toml");
+    fs::write(
+        &repos_toml,
+        format!(
+            "[repos.alpha]\nroot = \"{}\"\n[repos.beta]\nroot = \"{}\"\n",
+            alpha_root.display(),
+            beta_root.display(),
+        ),
+    )
+    .unwrap();
+    let registered_repos = load_repos_config(&repos_toml, &default_allow).unwrap();
+
+    let key_file = dir.path().join("secret.key");
+    let key = load_key(&key_file, false).unwrap();
+    let key_str = key.as_str().to_owned();
+    let protected = vec![default_allow.clone(), key_file.clone(), repos_toml.clone()];
+    let runtime = Arc::new(RuntimeState::open(dir.path(), 3101).unwrap());
+
+    let beta_id = "t_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let other_id = "t_cccccccccccccccccccccccccccccccc";
+    let beta_wt = dir.path().join("wt").join(beta_id);
+    let other_wt = dir.path().join("wt").join(other_id);
+    fs::create_dir_all(&beta_wt).unwrap();
+    fs::create_dir_all(&other_wt).unwrap();
+    let expires = gemlatch::clock::Utc::now() + gemlatch::clock::TimeDelta::seconds(600);
+
+    runtime
+        .set_lease_for(&Lease {
+            task_id: beta_id.to_owned(),
+            original_root: beta_canon.clone(),
+            active_root: beta_wt.clone(),
+            worker_pid: None,
+            expires_at: expires,
+            isolation: Some(Isolation {
+                repo_root: beta_canon.clone(),
+                worktree_path: beta_wt,
+                branch: format!("gemlatch/{beta_id}"),
+                base: "HEAD".to_owned(),
+                export_patch_only: true,
+                cargo_target_dir: None,
+                private_cargo_target: false,
+                pooled_cargo_target: false,
+                cargo_target_lock: None,
+                worktree_prepare_ms: 0,
+            }),
+        })
+        .unwrap();
+    runtime
+        .set_lease_for(&Lease {
+            task_id: other_id.to_owned(),
+            original_root: other_canon.clone(),
+            active_root: other_wt.clone(),
+            worker_pid: None,
+            expires_at: expires,
+            isolation: Some(Isolation {
+                repo_root: other_canon.clone(),
+                worktree_path: other_wt,
+                branch: format!("gemlatch/{other_id}"),
+                base: "HEAD".to_owned(),
+                export_patch_only: true,
+                cargo_target_dir: None,
+                private_cargo_target: false,
+                pooled_cargo_target: false,
+                cargo_target_lock: None,
+                worktree_prepare_ms: 0,
+            }),
+        })
+        .unwrap();
+
+    let tools = AgentTools::new_with_options(&alpha_canon, &default_allow, false, protected.clone())
+        .unwrap()
+        .with_delegate(true)
+        .unwrap()
+        .with_global_task_store(runtime.tasks_path())
+        .unwrap()
+        .with_redaction_secrets(false, &[&key_str])
+        .unwrap();
+    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let task_tools = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+    let manager = Arc::new(WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
+        current: shared.clone(),
+        task_tools: task_tools.clone(),
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: default_allow,
+        registered_repos,
+        key_file_path: key_file,
+        lead_key_file_path: dir.path().join("lead.key"),
+        allow_shell_exec: false,
+        enable_delegate: true,
+        enable_web_lead: false,
+        max_global_workers: 4,
+        allow_read_image: false,
+        unrestricted_fs: false,
+        protected_paths: protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
+        no_redact: false,
+        redaction_keys: vec![key_str],
+        runtime: Some(runtime),
+    });
+
+    let server = McpServer::from_shared_with_registry(
+        shared,
+        task_tools,
+        ExecutionGuard::new(),
+        ToolOptions {
+            allow_shell_exec: false,
+            enable_delegate: true,
+            allow_read_image: false,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let shutdown = CancellationToken::new();
+    let router = app(server, manager, key, None, port, shutdown.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let health = send_raw_http(
+        addr,
+        &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    let health_json: serde_json::Value = serde_json::from_str(http_body(&health)).unwrap();
+    let active_leases = health_json["active_leases"].as_array().unwrap();
+    assert_eq!(active_leases.len(), 2, "{health_json}");
+
+    let beta_entry = active_leases
+        .iter()
+        .find(|entry| entry["task_id"] == beta_id)
+        .expect("beta lease missing");
+    assert_eq!(beta_entry["repo"], "beta");
+    let other_entry = active_leases
+        .iter()
+        .find(|entry| entry["task_id"] == other_id)
+        .expect("unregistered lease missing");
+    assert!(other_entry["repo"].is_null(), "{other_entry}");
+
+    let iso_lease = &health_json["isolation_lease"];
+    let iso_tid = iso_lease["task_id"].as_str().unwrap();
+    let matching = active_leases
+        .iter()
+        .find(|entry| entry["task_id"] == iso_tid)
+        .unwrap();
+    assert_eq!(iso_lease["repo"], matching["repo"]);
+
+    let serialized = format!("{}{}", health_json["active_leases"], health_json["isolation_lease"]);
+    assert!(!serialized.contains(&*beta_canon.to_string_lossy()), "{serialized}");
+    assert!(!serialized.contains(&*other_canon.to_string_lossy()), "{serialized}");
+    assert!(!serialized.contains(&*beta_root.to_string_lossy()), "{serialized}");
+    assert!(!serialized.contains(&*other_root.to_string_lossy()), "{serialized}");
+
+    shutdown.cancel();
+    server_task.abort();
+}

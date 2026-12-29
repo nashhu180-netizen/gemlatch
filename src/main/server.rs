@@ -164,6 +164,14 @@ pub(super) struct WorkspaceManager {
 }
 
 impl WorkspaceManager {
+    pub(super) fn repo_name_for_root(&self, root: &Path) -> Option<&str> {
+        let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        self.registered_repos
+            .values()
+            .find(|repo| repo.root == canonical || repo.root == root)
+            .map(|repo| repo.name.as_str())
+    }
+
     pub(super) fn claim_workspace(&self, root: &Path) -> std::io::Result<()> {
         let root = std::fs::canonicalize(root)?;
         let mut locks = self
@@ -533,15 +541,18 @@ pub(super) fn app_with_max_mcp_body(
                     .map(|lease| {
                         json!({
                             "task_id": lease.task_id,
+                            "repo": state.manager.repo_name_for_root(&lease.original_root),
                             "branch": lease.isolation.as_ref().map(|iso| iso.branch.as_str()),
                             "expires_at": lease.expires_at.to_rfc3339(),
                         })
                     })
                     .collect();
                 let isolation_lease = leases_vec.into_iter().next().and_then(|lease| {
+                    let repo = state.manager.repo_name_for_root(&lease.original_root);
                     lease.isolation.map(|isolation| {
                         json!({
                             "task_id": lease.task_id,
+                            "repo": repo,
                             "branch": isolation.branch,
                             "expires_at": lease.expires_at.to_rfc3339(),
                         })
