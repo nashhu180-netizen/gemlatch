@@ -377,11 +377,20 @@ async fn probe_page_inner(
                 .filter(n => !n.parentElement?.closest('user-query,[data-test-id="user-query"]'));
             const lastUserText = userMessages.at(-1)?.innerText || '';
             const lastUserTaskId = lastUserText.match(/task_id="(t(?:ask)?_[a-z0-9_]+)"/i)?.[1] || null;
+            const webModel = currentWebModel(document, sel.model_picker, sel.model_option, isVis);
             const modeControls = findModeControls(sel.mode_button, input);
             const activeMode = modeControls.find(control => control.active
                 && (control.sameInputRegion || control.sameMain || control.fallbackPair));
-            const uiMode = activeMode ? activeMode.mode : null;
-            const webModel = currentWebModel(document, sel.model_picker, sel.model_option, isVis);
+            const hasLegacyModeToggle = modeControls.some(control =>
+                control.sameInputRegion || control.sameMain || control.fallbackPair);
+            // Unified Gemini Web layout removed the separate Chat/Task segmented toggle
+            // and unified mode/model selection under the mode picker button (e.g.
+            // "Open mode picker, currently Neon"). When no legacy toggle exists but the
+            // page is logged in, input is ready, and a mode/model picker value is mounted,
+            // treat the unified layout as 'task' mode so downstream model gating still runs.
+            const uiMode = activeMode
+                ? activeMode.mode
+                : (!hasLegacyModeToggle && !loginRedirect && !!input && !!webModel ? 'task' : null);
             return {{
                 url,
                 page_lang: (() => {{ const l = document.documentElement && document.documentElement.lang ? String(document.documentElement.lang).trim() : ''; return l.length > 0 ? l : null; }})(),
