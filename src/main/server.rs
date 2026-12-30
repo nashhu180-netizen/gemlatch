@@ -568,6 +568,9 @@ pub(super) fn app_with_max_mcp_body(
                     .runtime
                     .as_ref()
                     .map_or_else(Vec::new, |r| r.all_recovery_diagnostics().unwrap_or_default());
+                if let Some(b) = bus.as_ref() {
+                    let _ = b.reap_stale_tasks();
+                }
                 Json(json!({
                     "status": "ok",
                     "version": env!("CARGO_PKG_VERSION"),

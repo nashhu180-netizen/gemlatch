@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use crate::clock::{SecondsFormat, Utc};
+use crate::clock::{DateTime, SecondsFormat, TimeDelta, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -34,6 +34,74 @@ pub const MAX_ACCEPTANCE_TIMEOUT_SEC: u64 = 600;
 pub const DEFAULT_MAX_ACCEPTANCE_RETRIES: u32 = 3;
 pub const MAX_ACCEPTANCE_RETRIES_LIMIT: u32 = 10;
 pub const MAX_CONCURRENT_TASKS: usize = 8;
+pub const DEFAULT_STALE_TASK_TTL_SECS: i64 = 3600;
+
+fn stale_task_ttl_secs() -> i64 {
+    match std::env::var("GEMLATCH_STALE_TASK_TTL_SECS") {
+        Ok(raw) => match raw.trim().parse::<i64>() {
+            Ok(0) => 0,
+            Ok(secs) if secs > 0 => secs,
+            _ => DEFAULT_STALE_TASK_TTL_SECS,
+        },
+        Err(_) => DEFAULT_STALE_TASK_TTL_SECS,
+    }
+}
+
+fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::<Utc>::parse_from_rfc3339(raw).ok()
+}
+
+fn latest_task_activity(
+    task: &TaskRecord,
+    heartbeat: Option<&McpHeartbeat>,
+) -> Option<DateTime<Utc>> {
+    [
+        heartbeat.and_then(|hb| hb.last_activity_at.as_deref()),
+        Some(task.updated_at.as_str()),
+        task.claimed_at.as_deref(),
+        Some(task.created_at.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(parse_rfc3339_utc)
+    .max()
+}
+
+fn reap_stale_in_data(
+    data: &mut TaskStoreData,
+    heartbeats: &BTreeMap<String, McpHeartbeat>,
+    next_seq: &mut u64,
+    now_utc: DateTime<Utc>,
+    timestamp: &str,
+    ttl_secs: i64,
+) -> Vec<String> {
+    if ttl_secs <= 0 {
+        return Vec::new();
+    }
+    let cutoff = now_utc - TimeDelta::seconds(ttl_secs);
+    let mut reaped = Vec::new();
+    for task in data
+        .tasks
+        .iter_mut()
+        .filter(|task| !task.status.is_terminal())
+    {
+        let hb = heartbeats.get(&task.task_id);
+        if hb.map_or(0, |hb| hb.in_flight_calls) > 0 {
+            continue;
+        }
+        if latest_task_activity(task, hb).is_some_and(|last| last < cutoff) {
+            *next_seq = next_seq.saturating_add(1);
+            task.acceptance_pending = None;
+            task.status = TaskStatus::Cancelled;
+            task.updated_at = timestamp.to_owned();
+            task.completed_at = Some(timestamp.to_owned());
+            task.error_code = Some("stale_task_timeout".to_owned());
+            task.seq = *next_seq;
+            reaped.push(task.task_id.clone());
+        }
+    }
+    reaped
+}
 
 fn default_acceptance_timeout_sec() -> u64 {
     DEFAULT_ACCEPTANCE_TIMEOUT_SEC
@@ -479,7 +547,7 @@ impl TaskBus {
         trim_history(&mut data);
         let initial_seq = data.tasks.iter().map(|task| task.seq).max().unwrap_or(0);
         let (notify_tx, _) = watch::channel(initial_seq);
-        Ok(Self {
+        let bus = Self {
             sandbox,
             writer: Mutex::new(()),
             state: Mutex::new(BusState {
@@ -491,7 +559,9 @@ impl TaskBus {
             notify_tx,
             redactor: RwLock::new(Arc::new(Redactor::default())),
             global_storage: None,
-        })
+        };
+        bus.reap_stale_tasks()?;
+        Ok(bus)
     }
 
     /// Opens the gateway store, using pre-upgrade workspace history on first use.
@@ -503,7 +573,46 @@ impl TaskBus {
             self.notify_tx.send_replace(guard.seq);
         }
         self.global_storage = Some(path);
+        self.reap_stale_tasks()?;
         Ok(self)
+    }
+
+    pub fn reap_stale_tasks(&self) -> Result<usize, TaskBusError> {
+        self.reap_stale_tasks_with_ttl(stale_task_ttl_secs())
+    }
+
+    pub fn reap_stale_tasks_with_ttl(&self, ttl_secs: i64) -> Result<usize, TaskBusError> {
+        if ttl_secs <= 0 {
+            return Ok(0);
+        }
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut next_data = guard.data.clone();
+        let heartbeats = guard.heartbeats.clone();
+        let mut next_seq = guard.seq;
+        drop(guard);
+
+        let now_utc = Utc::now();
+        let timestamp = now_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let reaped = reap_stale_in_data(
+            &mut next_data,
+            &heartbeats,
+            &mut next_seq,
+            now_utc,
+            &timestamp,
+            ttl_secs,
+        );
+        if reaped.is_empty() {
+            return Ok(0);
+        }
+        trim_history(&mut next_data);
+        let count = reaped.len();
+        self.publish(next_data, next_seq, move |hbs| {
+            for id in reaped {
+                hbs.remove(&id);
+            }
+        })?;
+        Ok(count)
     }
 
     pub fn with_unrestricted(mut self, enabled: bool) -> Self {
@@ -866,10 +975,20 @@ impl TaskBus {
         let _writer = self.writer.lock().expect("task writer mutex poisoned");
         let guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
-        let timestamp = now();
+        let heartbeats_snapshot = guard.heartbeats.clone();
+        let now_utc = Utc::now();
+        let timestamp = now_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
         let mut next_seq = guard.seq;
         drop(guard);
 
+        let reaped_ids = reap_stale_in_data(
+            &mut next_data,
+            &heartbeats_snapshot,
+            &mut next_seq,
+            now_utc,
+            &timestamp,
+            stale_task_ttl_secs(),
+        );
         let active_count = next_data
             .tasks
             .iter()
@@ -968,6 +1087,9 @@ impl TaskBus {
 
         let inserted_id = record.task_id.clone();
         self.publish(next_data, next_seq, move |heartbeats| {
+            for id in reaped_ids {
+                heartbeats.remove(&id);
+            }
             heartbeats.insert(inserted_id, McpHeartbeat::default());
         })?;
         Ok(record)
@@ -2646,5 +2768,118 @@ mod tests {
         assert_eq!(parsed.error_code, None);
         assert_eq!(parsed.duration_ms, None);
         assert_eq!(parsed.approval_tool, None);
+    }
+
+    #[test]
+    fn reap_stale_claimed_task_on_load_preserves_fresh_task() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let mut stale_req = sample_req("Stale claimed", false);
+        stale_req.allow_concurrent = true;
+        let stale = bus.submit_task(stale_req).unwrap();
+        bus.claim_pending_task(Some(&stale.task_id)).unwrap();
+        let mut fresh_req = sample_req("Fresh claimed", false);
+        fresh_req.allow_concurrent = true;
+        let fresh = bus.submit_task(fresh_req).unwrap();
+        bus.claim_pending_task(Some(&fresh.task_id)).unwrap();
+
+        let two_hours_ago = (Utc::now() - TimeDelta::seconds(7200))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        {
+            let _writer = bus.writer.lock().unwrap();
+            let mut state = bus.state.lock().unwrap();
+            let task = state
+                .data
+                .tasks
+                .iter_mut()
+                .find(|t| t.task_id == stale.task_id)
+                .unwrap();
+            task.created_at = two_hours_ago.clone();
+            task.claimed_at = Some(two_hours_ago.clone());
+            task.updated_at = two_hours_ago;
+            let mut data = state.data.clone();
+            drop(state);
+            bus.persist(&mut data).unwrap();
+        }
+
+        let reloaded = TaskBus::load(temp.path()).unwrap();
+        let stale_after = reloaded.get_task(&stale.task_id).unwrap().task;
+        assert_eq!(stale_after.status, TaskStatus::Cancelled);
+        assert_eq!(stale_after.error_code.as_deref(), Some("stale_task_timeout"));
+        assert!(stale_after.completed_at.is_some());
+
+        let fresh_after = reloaded.get_task(&fresh.task_id).unwrap().task;
+        assert_eq!(fresh_after.status, TaskStatus::Claimed);
+        assert_eq!(reloaded.active_task_ids(), vec![fresh.task_id]);
+    }
+
+    #[test]
+    fn submit_checked_reaps_stale_task_instead_of_conflict() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let zombie = bus
+            .submit_task(sample_req("Zombie sequential", false))
+            .unwrap();
+        bus.claim_pending_task(Some(&zombie.task_id)).unwrap();
+
+        let two_hours_ago = (Utc::now() - TimeDelta::seconds(7200))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        {
+            let mut state = bus.state.lock().unwrap();
+            let task = state
+                .data
+                .tasks
+                .iter_mut()
+                .find(|t| t.task_id == zombie.task_id)
+                .unwrap();
+            task.created_at = two_hours_ago.clone();
+            task.claimed_at = Some(two_hours_ago.clone());
+            task.updated_at = two_hours_ago;
+        }
+
+        let mut next_req = sample_req("New sequential", false);
+        next_req.force = false;
+        next_req.allow_concurrent = false;
+        let created = bus.submit_task(next_req).unwrap();
+
+        let zombie_after = bus.get_task(&zombie.task_id).unwrap().task;
+        assert_eq!(zombie_after.status, TaskStatus::Cancelled);
+        assert_eq!(zombie_after.error_code.as_deref(), Some("stale_task_timeout"));
+        assert_eq!(bus.active_task_ids(), vec![created.task_id]);
+    }
+
+    #[test]
+    fn reap_skips_task_with_in_flight_calls() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let active = bus
+            .submit_task(sample_req("In-flight old task", false))
+            .unwrap();
+        bus.claim_pending_task(Some(&active.task_id)).unwrap();
+
+        let two_hours_ago = (Utc::now() - TimeDelta::seconds(7200))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        {
+            let mut state = bus.state.lock().unwrap();
+            let task = state
+                .data
+                .tasks
+                .iter_mut()
+                .find(|t| t.task_id == active.task_id)
+                .unwrap();
+            task.created_at = two_hours_ago.clone();
+            task.claimed_at = Some(two_hours_ago.clone());
+            task.updated_at = two_hours_ago.clone();
+            let hb = state
+                .heartbeats
+                .entry(active.task_id.clone())
+                .or_default();
+            hb.in_flight_calls = 1;
+            hb.last_activity_at = Some(two_hours_ago);
+        }
+
+        let reaped = bus.reap_stale_tasks_with_ttl(3600).unwrap();
+        assert_eq!(reaped, 0);
+        assert_eq!(bus.active_task_ids(), vec![active.task_id]);
     }
 }
