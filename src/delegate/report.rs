@@ -19,6 +19,68 @@ use super::{OutputFormat, exit_code_for_status, exit_reason_for_code};
 
 const MAX_WEB_EXCERPT_BYTES: usize = 400;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageDiagnostic {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ready_state: String,
+    pub logged_in: bool,
+    pub input_ready: bool,
+    pub generating: bool,
+    pub approval_card_visible: bool,
+    pub rate_limited: bool,
+    pub captcha_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connecting_to_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply_preview: Option<String>,
+}
+
+impl PageDiagnostic {
+    pub fn from_probe(probe: &crate::gemini_dom::PageProbe) -> Self {
+        let trimmed = probe.last_reply_preview.trim();
+        let last_reply_preview = if trimmed.is_empty() {
+            None
+        } else {
+            Some(truncate_utf8(trimmed, MAX_WEB_EXCERPT_BYTES, "..."))
+        };
+        Self {
+            url: probe.url.clone(),
+            ready_state: probe.ready_state.clone(),
+            logged_in: probe.logged_in,
+            input_ready: probe.input_ready,
+            generating: probe.generating,
+            approval_card_visible: probe.approval_card_visible,
+            rate_limited: probe.rate_limited,
+            captcha_required: probe.captcha_required,
+            ui_mode: probe.ui_mode.clone(),
+            web_model: probe.web_model.clone(),
+            connecting_to_app: probe.connecting_to_app.clone(),
+            last_reply_preview,
+        }
+    }
+
+    pub fn redact(&mut self, redactor: &crate::redact::Redactor) {
+        self.url = redactor.redact(TextKind::Source, &self.url);
+        for field in [
+            &mut self.ui_mode,
+            &mut self.web_model,
+            &mut self.connecting_to_app,
+            &mut self.last_reply_preview,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *field = redactor.redact(TextKind::Source, field);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FullDelegateReport {
     pub task_id: String,
@@ -79,6 +141,8 @@ pub struct FullDelegateReport {
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_diagnostic: Option<PageDiagnostic>,
     #[serde(default)]
     pub metrics: TaskMetrics,
 }
@@ -139,6 +203,8 @@ pub struct DelegateReport {
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_diagnostic: Option<PageDiagnostic>,
     #[serde(default)]
     pub metrics: TaskMetrics,
 }
@@ -256,8 +322,15 @@ impl DelegateReport {
                 *value = truncate_utf8(value, 512, "...");
             }
         }
+        if let Some(diag) = &mut self.page_diagnostic {
+            diag.url = truncate_utf8(&diag.url, 512, "...");
+            if let Some(preview) = &mut diag.last_reply_preview {
+                *preview = truncate_utf8(preview, MAX_WEB_EXCERPT_BYTES, "...");
+            }
+        }
         if crate::budgets::encode_json(&self, LIMIT).is_err() {
             self.review = None;
+            self.page_diagnostic = None;
         }
         crate::budgets::encode_json(&self, LIMIT)?;
         Ok(self)
@@ -288,6 +361,8 @@ pub(super) struct ReportAssemblyInput {
     pub(super) web_reply_excerpt: Option<String>,
     pub(super) action_required: Option<String>,
     pub(super) allow_compact_excerpt: bool,
+    #[serde(default)]
+    pub(super) page_diagnostic: Option<PageDiagnostic>,
 }
 
 pub(super) struct ReportPersistence {
@@ -300,6 +375,16 @@ pub(super) async fn build_final_report(
     status: TaskStatus,
     web_reply_excerpt: Option<String>,
     action_required: Option<String>,
+) -> DelegateReport {
+    build_final_report_with_diagnostic(ctx, status, web_reply_excerpt, action_required, None).await
+}
+
+pub(super) async fn build_final_report_with_diagnostic(
+    ctx: &ReportContext<'_>,
+    status: TaskStatus,
+    web_reply_excerpt: Option<String>,
+    action_required: Option<String>,
+    page_diagnostic: Option<PageDiagnostic>,
 ) -> DelegateReport {
     let git_stat = ctx.git_stat().await;
     let rep = ctx.envelope.and_then(|e| e.task.report.as_ref());
@@ -325,6 +410,7 @@ pub(super) async fn build_final_report(
             web_reply_excerpt,
             action_required,
             allow_compact_excerpt: raw_summary_empty,
+            page_diagnostic,
         },
     )
     .report
@@ -506,6 +592,7 @@ pub(super) fn assemble_and_persist_reports(
         prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
         target_id: target_id.clone(),
         send_phase: send_phase.clone(),
+        page_diagnostic: input.page_diagnostic.clone(),
         metrics: metrics.clone(),
         ..Default::default()
     };
@@ -567,6 +654,7 @@ pub(super) fn assemble_and_persist_reports(
         prompt_truncated_bytes: ctx.web_meta.prompt_truncated_bytes,
         target_id,
         send_phase,
+        page_diagnostic: input.page_diagnostic,
         metrics,
         ..Default::default()
     };
@@ -612,6 +700,7 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
                 web_reply_excerpt: compact.web_reply_excerpt.clone(),
                 target_id: compact.target_id.clone(),
                 send_phase: compact.send_phase.clone(),
+                page_diagnostic: compact.page_diagnostic.clone(),
                 ..Default::default()
             },
             Err(error) => return Err(error),
@@ -629,6 +718,9 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
     }
     if compact.send_phase.is_some() {
         full.send_phase.clone_from(&compact.send_phase);
+    }
+    if compact.page_diagnostic.is_some() {
+        full.page_diagnostic.clone_from(&compact.page_diagnostic);
     }
     if full.status != compact.status || full.summary.is_empty() {
         full.summary.clone_from(&compact.summary);

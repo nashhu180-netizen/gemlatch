@@ -1155,3 +1155,94 @@ fn prepare_batch_submission_cross_workspace_root_and_per_item_roots() {
         Some(&canon_b)
     );
 }
+
+#[test]
+fn parse_continue_busy_grace_secs_clamps_and_defaults() {
+    use super::watchdog::parse_continue_busy_grace_secs;
+
+    assert_eq!(parse_continue_busy_grace_secs(None), 10);
+    assert_eq!(parse_continue_busy_grace_secs(Some("3")), 3);
+    assert_eq!(parse_continue_busy_grace_secs(Some("0")), 1);
+    assert_eq!(parse_continue_busy_grace_secs(Some("999")), 60);
+    assert_eq!(parse_continue_busy_grace_secs(Some("abc")), 10);
+}
+
+#[test]
+fn page_diagnostic_from_probe_and_emit_error_json() {
+    let long_preview = "中".repeat(220);
+    let probe = crate::gemini_dom::PageProbe {
+        url: "https://gemini.google.com/app/diag123?hl=en".into(),
+        ready_state: "complete".into(),
+        logged_in: true,
+        input_ready: true,
+        generating: true,
+        approval_card_visible: false,
+        rate_limited: false,
+        captcha_required: false,
+        ui_mode: Some("task".into()),
+        web_model: Some("Neon".into()),
+        connecting_to_app: Some("Gemlatch".into()),
+        last_reply_preview: long_preview,
+        ..Default::default()
+    };
+    let diag = PageDiagnostic::from_probe(&probe);
+    assert_eq!(diag.url, probe.url);
+    assert_eq!(diag.ready_state, "complete");
+    assert!(diag.logged_in && diag.input_ready && diag.generating);
+    assert!(!diag.approval_card_visible);
+    assert_eq!(diag.ui_mode.as_deref(), Some("task"));
+    assert_eq!(diag.web_model.as_deref(), Some("Neon"));
+    assert_eq!(diag.connecting_to_app.as_deref(), Some("Gemlatch"));
+    let preview = diag.last_reply_preview.as_deref().unwrap();
+    assert!(preview.len() <= 400, "preview len={}", preview.len());
+    assert!(preview.ends_with("..."), "{preview}");
+
+    let empty_probe = crate::gemini_dom::PageProbe {
+        last_reply_preview: "   \n  ".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        PageDiagnostic::from_probe(&empty_probe).last_reply_preview,
+        None
+    );
+
+    let err_with_diag = DelegateError::new(DelegateErrorKind::CdpUnavailable, "busy tab")
+        .with_send_phase("not_sent")
+        .with_page_diagnostic(diag.clone());
+    let json_with: Value = serde_json::from_str(&emit_error_json(&err_with_diag)).unwrap();
+    assert_eq!(json_with["page_diagnostic"]["ui_mode"], "task");
+    assert_eq!(json_with["page_diagnostic"]["web_model"], "Neon");
+    assert_eq!(json_with["page_diagnostic"]["generating"], true);
+
+    let err_without_diag = DelegateError::new(DelegateErrorKind::LocalError, "plain err");
+    let json_without: Value = serde_json::from_str(&emit_error_json(&err_without_diag)).unwrap();
+    assert!(json_without.get("page_diagnostic").is_none());
+}
+
+#[test]
+fn bounded_for_storage_preserves_page_diagnostic() {
+    let report = DelegateReport {
+        task_id: "t_diag".into(),
+        status: TaskStatus::TimedOut,
+        exit_code: EXIT_TIMED_OUT,
+        exit_reason: "timed_out".into(),
+        summary: "idle timeout".into(),
+        page_diagnostic: Some(PageDiagnostic {
+            url: "https://gemini.google.com/app/idle123".into(),
+            ready_state: "complete".into(),
+            logged_in: true,
+            input_ready: true,
+            generating: true,
+            ui_mode: Some("task".into()),
+            web_model: Some("Neon".into()),
+            last_reply_preview: Some("Still thinking...".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let bounded = report.bounded_for_storage().unwrap();
+    let diag = bounded.page_diagnostic.expect("page_diagnostic preserved");
+    assert_eq!(diag.ui_mode.as_deref(), Some("task"));
+    assert_eq!(diag.web_model.as_deref(), Some("Neon"));
+    assert_eq!(diag.last_reply_preview.as_deref(), Some("Still thinking..."));
+}

@@ -4020,3 +4020,389 @@ async fn delegate_recovers_neon_connecting_to_gemlatch_stall_and_diagnoses_perma
     );
     assert!(gw.active_task_id().await.is_none());
 }
+
+#[tokio::test]
+async fn tab_url_reuse_fails_fast_when_previous_turn_still_generating() {
+    let gw = GatewayGuard::spawn(true).await;
+    let http_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let ws_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let closed_tabs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let closed_tabs_http = closed_tabs.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = http_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let req_line = req.lines().next().unwrap_or("");
+            if req_line.contains("/json/close/") {
+                closed_tabs_http.lock().unwrap().push(req_line.to_owned());
+                let body = "Target is closing";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            if req_line.contains("/json/activate/") {
+                let body = "Target activated";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            let body = json!([{
+                "id": "TAB_BUSY",
+                "type": "page",
+                "title": "Gemini",
+                "url": "https://gemini.google.com/app/busy123",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/TAB_BUSY")
+            }])
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = ws_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else { continue };
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = if method == "Runtime.evaluate" {
+                        json!({
+                            "result": {
+                                "value": {
+                                    "url": "https://gemini.google.com/app/busy123",
+                                    "page_lang": "en",
+                                    "ready_state": "complete",
+                                    "logged_in": true,
+                                    "login_redirect": false,
+                                    "captcha_or_rate_limit": false,
+                                    "input_ready": true,
+                                    "input_empty": true,
+                                    "send_enabled": false,
+                                    "generating": true,
+                                    "approval_card_visible": false,
+                                    "reply_count": 1,
+                                    "last_reply_len": 24,
+                                    "last_reply_fingerprint": 42,
+                                    "last_reply_preview": "Waiting on previous turn",
+                                    "ui_mode": "task",
+                                    "web_model": "Neon"
+                                }
+                            }
+                        })
+                    } else {
+                        json!({})
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    let _ = ws.send(Message::Text(resp.into())).await;
+                }
+            });
+        }
+    });
+
+    let task_dir = tempdir().unwrap();
+    let task_file = task_dir.path().join("busy-reuse.md");
+    fs::write(&task_file, "Reuse busy tab test").unwrap();
+    let task_file_str = task_file.to_str().unwrap().to_owned();
+    let started = std::time::Instant::now();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_gemlatch"))
+            .args([
+                "delegate",
+                "--port",
+                &gw.port.to_string(),
+                "--cdp-port",
+                &http_port.to_string(),
+                "--tab-url",
+                "https://gemini.google.com/app/busy123",
+                "--ui-mode",
+                "task",
+                "--web-model",
+                "Neon",
+                "--task-file",
+                &task_file_str,
+                "--format",
+                "json",
+            ])
+            .env("GEMLATCH_NO_NOTIFY", "1")
+            .env("GEMLATCH_READY_TIMEOUT_SEC", "30")
+            .env("GEMLATCH_CONTINUE_BUSY_GRACE_SEC", "1")
+            .env_remove("GEMLATCH_MENTION")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "expected fail-fast <10s, got {elapsed:?}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(12),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_json["send_phase"], "not_sent", "{err_json}");
+    let detail = err_json["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("cannot reuse --tab-url/--continue tab"),
+        "{err_json}"
+    );
+    assert!(detail.contains("--new-chat"), "{err_json}");
+    assert_eq!(err_json["page_diagnostic"]["generating"], true, "{err_json}");
+    assert_eq!(err_json["page_diagnostic"]["ui_mode"], "task", "{err_json}");
+    assert_eq!(err_json["page_diagnostic"]["web_model"], "Neon", "{err_json}");
+    assert!(
+        closed_tabs.lock().unwrap().is_empty(),
+        "pre-existing busy tab must not be closed: {:?}",
+        *closed_tabs.lock().unwrap()
+    );
+    assert!(gw.active_task_id().await.is_none());
+}
+
+#[tokio::test]
+async fn idle_timeout_report_includes_page_diagnostic_snapshot() {
+    let gw = GatewayGuard::spawn(true).await;
+    let http_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let ws_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = http_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req_line = String::from_utf8_lossy(&buf[..n]);
+            let tab = json!({
+                "id": "TAB_IDLE_DIAG",
+                "type": "page",
+                "title": "Gemini",
+                "url": "https://gemini.google.com/app",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/TAB_IDLE_DIAG")
+            });
+            let body = if req_line.contains("/json/new") {
+                tab.to_string()
+            } else if req_line.contains("/json/activate/") || req_line.contains("/json/close/") {
+                let text = "ok";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                continue;
+            } else {
+                json!([tab]).to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let gw_port = gw.port;
+    let gw_key = gw.key.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = ws_listener.accept().await else {
+                break;
+            };
+            let key = gw_key.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let mut draft = String::new();
+                let mut user_messages: usize = 0;
+                let mut generating = false;
+                let mut active_tid: Option<String> = None;
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else { continue };
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "Input.insertText" => {
+                            let s = req["params"]["text"].as_str().unwrap_or("");
+                            draft.push_str(s);
+                            if let Some((_, rest)) = draft.split_once("task_id=\"")
+                                && let Some((tid, _)) = rest.split_once('"')
+                            {
+                                active_tid = Some(tid.to_owned());
+                            }
+                            json!({})
+                        }
+                        "Runtime.evaluate" => {
+                            let expr = req["params"]["expression"].as_str().unwrap_or("");
+                            if expr.contains("sel.send_button") && expr.contains("btn.scrollIntoView(") {
+                                draft.clear();
+                                user_messages += 1;
+                                generating = true;
+                                if let Some(tid) = active_tid.clone() {
+                                    let k = key.clone();
+                                    tokio::spawn(async move {
+                                        let claim = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": 1,
+                                            "method": "tools/call",
+                                            "params": {
+                                                "name": "get_pending_task",
+                                                "arguments": { "task_id": tid }
+                                            }
+                                        })
+                                        .to_string();
+                                        mcp_post(gw_port, &k, &claim).await;
+                                    });
+                                }
+                                json!({ "result": { "value": true } })
+                            } else if expr.contains("loginRedirect") {
+                                let preview = if generating {
+                                    "Still thinking after get_pending_task"
+                                } else {
+                                    ""
+                                };
+                                let url = if generating {
+                                    "https://gemini.google.com/app/idle_diag_chat"
+                                } else {
+                                    "https://gemini.google.com/app"
+                                };
+                                let mut probe = json!({
+                                    "url": url,
+                                    "page_lang": "en",
+                                    "ready_state": "complete",
+                                    "logged_in": true,
+                                    "login_redirect": false,
+                                    "captcha_or_rate_limit": false,
+                                    "input_ready": true,
+                                    "input_empty": draft.trim().is_empty(),
+                                    "user_message_count": user_messages,
+                                    "send_enabled": !generating,
+                                    "generating": generating,
+                                    "approval_card_visible": false,
+                                    "reply_count": 0,
+                                    "last_user_task_id": active_tid,
+                                    "last_reply_len": preview.len(),
+                                    "last_reply_fingerprint": preview.len() as u32,
+                                    "last_reply_preview": preview,
+                                    "ui_mode": "task",
+                                    "web_model": "Neon"
+                                });
+                                if expr.contains("last_reply: lastText") {
+                                    probe["last_reply"] = json!(preview);
+                                }
+                                json!({ "result": { "value": probe } })
+                            } else if expr.contains("const out = [];")
+                                && expr.contains("seen.add(label)")
+                            {
+                                json!({ "result": { "value": ["Neon", "Helium"] } })
+                            } else {
+                                json!({ "result": { "value": true } })
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    let _ = ws.send(Message::Text(resp.into())).await;
+                }
+            });
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let report_path = tmp.path().join("idle-report.json");
+    let report_path_str = report_path.to_str().unwrap().to_owned();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_gemlatch"))
+            .args([
+                "delegate",
+                "--prompt",
+                "Idle diagnostic test",
+                "--port",
+                &gw.port.to_string(),
+                "--cdp-port",
+                &http_port.to_string(),
+                "--new-chat",
+                "--ui-mode",
+                "task",
+                "--web-model",
+                "Neon",
+                "--idle-timeout-sec",
+                "1",
+                "--timeout-sec",
+                "30",
+                "--report-path",
+                &report_path_str,
+                "--format",
+                "json",
+            ])
+            .env("GEMLATCH_NO_NOTIFY", "1")
+            .env_remove("GEMLATCH_MENTION")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let compact: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(compact["exit_reason"], "timed_out", "{compact}");
+    assert_eq!(compact["page_diagnostic"]["ui_mode"], "task", "{compact}");
+    assert_eq!(compact["page_diagnostic"]["web_model"], "Neon", "{compact}");
+    assert_eq!(compact["page_diagnostic"]["generating"], true, "{compact}");
+    assert!(
+        compact["page_diagnostic"]["last_reply_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Still thinking after get_pending_task"),
+        "{compact}"
+    );
+    let full: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(full["exit_reason"], "timed_out", "{full}");
+    assert_eq!(full["page_diagnostic"]["ui_mode"], "task", "{full}");
+    assert_eq!(full["page_diagnostic"]["web_model"], "Neon", "{full}");
+    assert_eq!(full["page_diagnostic"]["generating"], true, "{full}");
+    assert!(
+        full["page_diagnostic"]["last_reply_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Still thinking after get_pending_task"),
+        "{full}"
+    );
+    assert!(gw.active_task_id().await.is_none());
+}

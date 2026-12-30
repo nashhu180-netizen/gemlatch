@@ -26,7 +26,7 @@ pub use batch::{
 };
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
 pub use pool::{PoolPrepareOptions, run_pool_prepare, run_pool_prune, run_pool_status};
-pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
+pub use report::{DelegateReport, FullDelegateReport, PageDiagnostic, serialize_bounded_json};
 pub use report::{save_report_copy_result, update_managed_full_report};
 pub use review::{CrossReviewSummary, parse_review_findings};
 pub use session::{gemini_tab_urls_match, is_specific_gemini_chat_url};
@@ -107,6 +107,7 @@ pub struct DelegateError {
     pub retry_after_sec: Option<u64>,
     pub send_phase: Option<String>,
     pub target_id: Option<String>,
+    pub page_diagnostic: Option<PageDiagnostic>,
 }
 
 impl DelegateError {
@@ -117,6 +118,7 @@ impl DelegateError {
             retry_after_sec: None,
             send_phase: None,
             target_id: None,
+            page_diagnostic: None,
         }
     }
 
@@ -127,6 +129,11 @@ impl DelegateError {
 
     pub fn with_target_id(mut self, target_id: impl Into<String>) -> Self {
         self.target_id = Some(target_id.into());
+        self
+    }
+
+    pub fn with_page_diagnostic(mut self, diag: PageDiagnostic) -> Self {
+        self.page_diagnostic = Some(diag);
         self
     }
 }
@@ -696,6 +703,9 @@ pub fn emit_error_json(err: &DelegateError) -> String {
     }
     if let Some(tid) = &err.target_id {
         value["target_id"] = tid.clone().into();
+    }
+    if let Some(diag) = &err.page_diagnostic {
+        value["page_diagnostic"] = serde_json::to_value(diag).unwrap_or(Value::Null);
     }
     value.to_string()
 }

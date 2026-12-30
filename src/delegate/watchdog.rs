@@ -9,8 +9,9 @@ use crate::cdp::{CdpClient, CdpTarget, activate_tab, close_tab, list_targets};
 use crate::gemini_dom::{
     DomError, DomSelectors, PageProbe, SentinelDone, attach_files_bound, click_stop_and_wait_idle,
     ensure_ui_mode, ensure_web_model_candidates, extract_nonce_result, parse_sentinel,
-    prepare_prompt, probe_page_with_reply, probe_unblocked_page, same_or_created_conversation,
-    send_follow_up, submit_prepared_prompt, ui_mode_matches, web_model_matches,
+    prepare_prompt, probe_page, probe_page_with_reply, probe_unblocked_page,
+    same_or_created_conversation, send_follow_up, submit_prepared_prompt, ui_mode_matches,
+    web_model_matches,
 };
 use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::redact::{Redactor, TextKind};
@@ -27,9 +28,9 @@ use super::cdp_lease::{
 
 use super::monitor::{Observation, observe_page, observe_reply, observe_task};
 use super::report::{
-    DelegateReport, ReportAssemblyInput, ReportContext, ReportPersistence,
-    assemble_and_persist_reports, build_final_report, build_human_report, has_partial_output,
-    update_persisted_full_report,
+    DelegateReport, PageDiagnostic, ReportAssemblyInput, ReportContext, ReportPersistence,
+    assemble_and_persist_reports, build_final_report, build_final_report_with_diagnostic,
+    build_human_report, has_partial_output, update_persisted_full_report,
 };
 use super::review::run_cross_review;
 use super::session::{
@@ -62,6 +63,7 @@ pub(super) fn extract_approval_tool(reply: &str) -> Option<String> {
 }
 
 const DEFAULT_READY_TIMEOUT_SEC: u64 = 90;
+const DEFAULT_CONTINUE_BUSY_GRACE_SEC: u64 = 10;
 
 pub(super) fn parse_ready_timeout_secs(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -73,6 +75,26 @@ fn resolve_ready_timeout() -> Duration {
     Duration::from_secs(parse_ready_timeout_secs(
         std::env::var("GEMLATCH_READY_TIMEOUT_SEC").ok().as_deref(),
     ))
+}
+
+pub(super) fn parse_continue_busy_grace_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CONTINUE_BUSY_GRACE_SEC)
+        .clamp(1, 60)
+}
+
+fn resolve_continue_busy_grace() -> Duration {
+    Duration::from_secs(parse_continue_busy_grace_secs(
+        std::env::var("GEMLATCH_CONTINUE_BUSY_GRACE_SEC")
+            .ok()
+            .as_deref(),
+    ))
+}
+
+fn redacted_page_diagnostic(probe: &PageProbe, redactor: &Redactor) -> PageDiagnostic {
+    let mut diag = PageDiagnostic::from_probe(probe);
+    diag.redact(redactor);
+    diag
 }
 
 fn resolve_layout_retries() -> usize {
@@ -285,8 +307,18 @@ impl DelegatePage<'_> {
         let approval_tool = approval_card
             .then(|| extract_approval_tool(&reply))
             .flatten();
-        let reason_owned = match (&block, &approval_tool) {
-            (HumanBlock::ApprovalCard, Some(tool)) => {
+        let reused_tab_pre_send = (self.opts.tab_url.is_some() || self.opts.continue_chat)
+            && self.web_meta.send_phase.as_deref() == Some("not_sent");
+        let reason_owned = match (&block, &approval_tool, reused_tab_pre_send) {
+            (HumanBlock::ApprovalCard, Some(tool), true) => {
+                format!(
+                    "Reused --tab-url/--continue tab already has an unresolved Allow/Deny approval card in Chrome (tool: {tool}). Do not reuse this tab or send \"Allow\" as chat text; click Allow/Always allow on the card in Chrome, or start a --new-chat."
+                )
+            }
+            (HumanBlock::ApprovalCard, None, true) => {
+                "Reused --tab-url/--continue tab already has an unresolved Allow/Deny approval card in Chrome. Do not reuse this tab or send \"Allow\" as chat text; click Allow/Always allow on the card in Chrome, or start a --new-chat.".to_owned()
+            }
+            (HumanBlock::ApprovalCard, Some(tool), false) => {
                 format!(
                     "Gemini Web is showing an Allow/Deny approval card in Chrome (tool: {tool})."
                 )
@@ -1305,7 +1337,8 @@ pub(super) async fn execute_prepared(
                 pause.cancel();
             }
             let send_unknown = err.send_phase.as_deref() == Some("send_state_unknown");
-            if send_unknown || matches!(err.kind.exit_code(), 12 | 13) {
+            let reused_tab_busy = err.message.contains("cannot reuse --tab-url/--continue tab");
+            if !reused_tab_busy && (send_unknown || matches!(err.kind.exit_code(), 12 | 13)) {
                 let severity = if send_unknown
                     || (err.kind.exit_code() == 12
                         && !(err.message.contains("did not become ready")
@@ -1528,6 +1561,7 @@ impl DelegatePage<'_> {
             draft_written,
             web_meta,
             validated_attachments,
+            redactor,
             ..
         } = self;
         let required_chat = opts.tab_url.as_deref().or_else(|| {
@@ -1539,10 +1573,14 @@ impl DelegatePage<'_> {
         let selected_url = current_url.clone();
         let ready_timeout = resolve_ready_timeout();
         let ready_deadline = Instant::now() + ready_timeout;
+        let continue_busy_grace = resolve_continue_busy_grace();
+        let is_reused_tab = opts.tab_url.is_some() || opts.continue_chat;
         let has_gates = opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty();
         let mut interactive_ready_streak: u8 = 0;
         let mut complete_without_gates_since: Option<Instant> = None;
         let mut input_ready_without_gates_since: Option<Instant> = None;
+        let mut continue_busy_since: Option<Instant> = None;
+        let mut last_probe_diag: Option<PageDiagnostic>;
         let mut baseline = loop {
             if opts
                 .dispatch_paused
@@ -1555,6 +1593,7 @@ impl DelegatePage<'_> {
                 .await
                 .map_err(StartError::from_dom)?
                 .value;
+            last_probe_diag = Some(redacted_page_diagnostic(&probe, redactor));
             if is_specific_gemini_chat_url(&probe.url)
                 && (fresh_url
                     || required_chat
@@ -1590,8 +1629,31 @@ impl DelegatePage<'_> {
                     classify_dom_error(DomError::DispatchBlocked(
                         "an unsent draft is present; it was left untouched",
                     ))
-                    .with_send_phase("not_sent"),
+                    .with_send_phase("not_sent")
+                    .with_page_diagnostic(redacted_page_diagnostic(&probe, redactor)),
                 ));
+            }
+            if is_reused_tab && probe.input_ready && probe.generating {
+                let since = *continue_busy_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= continue_busy_grace {
+                    return Err(StartError::Delegate(
+                        DelegateError::new(
+                            DelegateErrorKind::CdpUnavailable,
+                            format!(
+                                "cannot reuse --tab-url/--continue tab while a previous turn is still active or blocked (generating=true, approval_card={}, connecting_to_app={:?}, ui_mode={:?}, web_model={:?}, url={:?}); resolve or close that tab and retry with --new-chat",
+                                probe.approval_card_visible,
+                                probe.connecting_to_app,
+                                probe.ui_mode,
+                                probe.web_model,
+                                probe.url
+                            ),
+                        )
+                        .with_send_phase("not_sent")
+                        .with_page_diagnostic(redacted_page_diagnostic(&probe, redactor)),
+                    ));
+                }
+            } else {
+                continue_busy_since = None;
             }
             if !probe.url.is_empty() {
                 current_url.clone_from(&probe.url);
@@ -1649,18 +1711,24 @@ impl DelegatePage<'_> {
                 input_ready_without_gates_since = None;
             }
             if Instant::now() >= ready_deadline {
-                return Err(StartError::Delegate(DelegateError::new(
-                    DelegateErrorKind::CdpUnavailable,
-                    format!(
-                        "Gemini Web input box did not become ready within {}s (ready_state={:?}, input_ready={}, ui_mode={:?}, web_model={:?}, url={:?})",
-                        ready_timeout.as_secs(),
-                        probe.ready_state,
-                        probe.input_ready,
-                        probe.ui_mode,
-                        probe.web_model,
-                        probe.url
-                    ),
-                )));
+                return Err(StartError::Delegate(
+                    DelegateError::new(
+                        DelegateErrorKind::CdpUnavailable,
+                        format!(
+                            "Gemini Web input box did not become ready within {}s (ready_state={:?}, input_ready={}, ui_mode={:?}, web_model={:?}, url={:?}, generating={}, approval_card={}, connecting_to_app={:?})",
+                            ready_timeout.as_secs(),
+                            probe.ready_state,
+                            probe.input_ready,
+                            probe.ui_mode,
+                            probe.web_model,
+                            probe.url,
+                            probe.generating,
+                            probe.approval_card_visible,
+                            probe.connecting_to_app
+                        ),
+                    )
+                    .with_page_diagnostic(redacted_page_diagnostic(&probe, redactor)),
+                ));
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         };
@@ -1680,12 +1748,23 @@ impl DelegatePage<'_> {
                     if ui_mode_matches(saved_mode, req_mode) {
                         web_meta.ui_mode = saved_mode.map(str::to_owned);
                     } else {
-                        return Err(StartError::Delegate(DelegateError::new(
+                        let diag =
+                            tokio::time::timeout(Duration::from_secs(1), probe_page(cdp, selectors))
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .map(|p| redacted_page_diagnostic(&p, redactor))
+                                .or_else(|| last_probe_diag.clone());
+                        let mut err = DelegateError::new(
                             DelegateErrorKind::GateMismatch,
                             format!(
                                 "cannot verify required --ui-mode '{req_mode}' on --continue tab (saved session ui_mode: {saved_mode:?}); start a fresh tab with --new-chat"
                             ),
-                        )));
+                        );
+                        if let Some(diag) = diag {
+                            err = err.with_page_diagnostic(diag);
+                        }
+                        return Err(StartError::Delegate(err));
                     }
                 } else {
                     match ensure_ui_mode(cdp, selectors, req_mode).await {
@@ -1695,7 +1774,24 @@ impl DelegatePage<'_> {
                         {
                             should_reload = true;
                         }
-                        Err(err) => return Err(StartError::from_dom(err)),
+                        Err(err) => {
+                            let diag = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                probe_page(cdp, selectors),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|p| redacted_page_diagnostic(&p, redactor))
+                            .or_else(|| last_probe_diag.clone());
+                            let mut start_err = StartError::from_dom(err);
+                            if let (StartError::Delegate(derr), Some(diag)) =
+                                (&mut start_err, diag)
+                            {
+                                derr.page_diagnostic = Some(diag);
+                            }
+                            return Err(start_err);
+                        }
                     }
                 }
             }
@@ -1712,7 +1808,20 @@ impl DelegatePage<'_> {
                     {
                         should_reload = true;
                     }
-                    Err(err) => return Err(StartError::from_dom(err)),
+                    Err(err) => {
+                        let diag =
+                            tokio::time::timeout(Duration::from_secs(1), probe_page(cdp, selectors))
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .map(|p| redacted_page_diagnostic(&p, redactor))
+                                .or_else(|| last_probe_diag.clone());
+                        let mut start_err = StartError::from_dom(err);
+                        if let (StartError::Delegate(derr), Some(diag)) = (&mut start_err, diag) {
+                            derr.page_diagnostic = Some(diag);
+                        }
+                        return Err(start_err);
+                    }
                 }
             } else if !should_reload {
                 break;
@@ -1751,13 +1860,16 @@ impl DelegatePage<'_> {
                 && (!opts.continue_chat || verify.ui_mode.is_some())
                 && !ui_mode_matches(verify.ui_mode.as_deref(), req_mode)
             {
-                return Err(StartError::Delegate(DelegateError::new(
-                    DelegateErrorKind::GateMismatch,
-                    format!(
-                        "pre-send verification failed for --ui-mode '{req_mode}' (observed: {:?})",
-                        verify.ui_mode
-                    ),
-                )));
+                return Err(StartError::Delegate(
+                    DelegateError::new(
+                        DelegateErrorKind::GateMismatch,
+                        format!(
+                            "pre-send verification failed for --ui-mode '{req_mode}' (observed: {:?})",
+                            verify.ui_mode
+                        ),
+                    )
+                    .with_page_diagnostic(redacted_page_diagnostic(&verify, redactor)),
+                ));
             }
             if !opts.web_model_candidates.is_empty()
                 && !opts
@@ -1765,13 +1877,16 @@ impl DelegatePage<'_> {
                     .iter()
                     .any(|c| web_model_matches(verify.web_model.as_deref(), c))
             {
-                return Err(StartError::Delegate(DelegateError::new(
-                    DelegateErrorKind::GateMismatch,
-                    format!(
-                        "pre-send verification failed for --web-model {:?} (observed: {:?})",
-                        opts.web_model_candidates, verify.web_model
-                    ),
-                )));
+                return Err(StartError::Delegate(
+                    DelegateError::new(
+                        DelegateErrorKind::GateMismatch,
+                        format!(
+                            "pre-send verification failed for --web-model {:?} (observed: {:?})",
+                            opts.web_model_candidates, verify.web_model
+                        ),
+                    )
+                    .with_page_diagnostic(redacted_page_diagnostic(&verify, redactor)),
+                ));
             }
             if verify.ui_mode.is_some() {
                 web_meta.ui_mode = verify.ui_mode;
@@ -2363,6 +2478,7 @@ async fn watchdog_loop(
     let mut connecting_stall = ConnectingStallTracker::from_env();
     let mut idle_stall = IdleStallTracker::new(page.opts.idle_timeout_sec, Instant::now());
     let mut last_envelope: Option<TaskEnvelope> = None;
+    let mut last_probe: Option<PageProbe> = None;
     let mut round_deadline = deadline.execution;
 
     loop {
@@ -2454,6 +2570,7 @@ async fn watchdog_loop(
                     available_reply(stability.last_preview(), saved_partial_reply.as_deref()),
                     connecting_stall.stalled_app(),
                     None,
+                    last_probe.as_ref(),
                 )
                 .await);
             }
@@ -2545,6 +2662,7 @@ async fn watchdog_loop(
                 available_reply(stability.last_preview(), saved_partial_reply.as_deref()),
                 connecting_stall.stalled_app(),
                 None,
+                last_probe.as_ref(),
             )
             .await);
         }
@@ -2564,6 +2682,7 @@ async fn watchdog_loop(
             stability.reset_idle();
         }
         let probe = probe.value;
+        last_probe = Some(probe.clone());
         if probe.web_model.is_some() {
             page.web_meta.web_model = probe.web_model.clone();
         }
@@ -2693,6 +2812,7 @@ async fn watchdog_loop(
                 fallback,
                 connecting_stall.stalled_app(),
                 Some(idle_secs),
+                Some(&probe),
             )
             .await);
         }
@@ -2916,6 +3036,7 @@ async fn finish_timeout(
     fallback: &str,
     connecting_stalled_app: Option<&str>,
     idle_stall_secs: Option<u64>,
+    last_probe: Option<&PageProbe>,
 ) -> DelegateReport {
     let (reason, error_code): (String, &'static str) = match (connecting_stalled_app, idle_stall_secs)
     {
@@ -2937,7 +3058,7 @@ async fn finish_timeout(
         ),
     };
     let blockers = [reason.clone()];
-    let (confirmation, reply) = tokio::join!(
+    let (confirmation, reply, fresh_probe) = tokio::join!(
         finalize_remote(
             page.opts.port,
             page.task_id,
@@ -2951,12 +3072,24 @@ async fn finish_timeout(
             }
         ),
         tokio::time::timeout(Duration::from_secs(1), page.capture_reply(fallback)),
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            probe_page(&page.cdp, page.selectors),
+        ),
     );
-    let report = build_final_report(
+    let diag = fresh_probe
+        .ok()
+        .and_then(Result::ok)
+        .filter(|p| gemini_tab_urls_match(&p.url, &page.current_url))
+        .as_ref()
+        .or(last_probe)
+        .map(|p| redacted_page_diagnostic(p, page.redactor));
+    let report = build_final_report_with_diagnostic(
         &page.report_context(env),
         TaskStatus::TimedOut,
         Some(reply.unwrap_or_else(|_| fallback.into())),
         Some(reason),
+        diag,
     )
     .await;
     confirmed_report(report, confirmation)
@@ -3141,6 +3274,7 @@ async fn finish_with_sentinel(
             web_reply_excerpt: reply.map(str::to_owned),
             action_required: None,
             allow_compact_excerpt: false,
+            page_diagnostic: None,
         },
     )
     .report;
